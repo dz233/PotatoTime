@@ -29,6 +29,6 @@ if __name__ == "__main__":
         # 自动验证只写日志并返回失败码，不反复打断用户。
         if "--smoke-exit" not in sys.argv and sys.platform == "win32":
             import ctypes
-            ctypes.windll.user32.MessageBoxW(0, f"应用启动失败，详细信息已保存：\n{log}", "TomatoTime", 16)
+            ctypes.windll.user32.MessageBoxW(0, f"应用启动失败，详细信息已保存：\n{log}", "薯时 PotatoTime", 16)
         code = 1
     raise SystemExit(code)

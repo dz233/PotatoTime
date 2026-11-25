@@ -343,7 +343,7 @@ class Store:
     def restore(self, path: Path) -> None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if data.get("version") not in (1, 2) or set(data.get("tables", {})) != set(TABLES):
-            raise ValueError("不是支持的 PotatoTime / TomatoTime 备份")
+            raise ValueError("不是支持的 PotatoTime 备份")
         for table in TABLES:
             columns = {r["name"] for r in self.rows(f"PRAGMA table_info({table})")}
             defaults = {"segments": {"tasks": "[]", "allocations": "[]", "allocation_mode": "auto", "revisions": "[]"}, "sessions": {"tasks": "[]", "activities": ""}}.get(table, {})

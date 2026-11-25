@@ -1517,7 +1517,7 @@ class MainWindow(QMainWindow):
             self.guard(save)
 
     def backup(self):
-        path, _ = QFileDialog.getSaveFileName(self, "导出完整备份", f"tomatotime-{now():%Y%m%d}.json", "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "导出完整备份", f"PotatoTime-{now():%Y%m%d}.json", "JSON (*.json)")
         if path:
             self.flush_day()
             self.flush_note()
