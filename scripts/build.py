@@ -38,8 +38,11 @@ def main():
     build_env["PYINSTALLER_CONFIG_DIR"] = str(cache)
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", str(release), "--workpath", str(work), str(root / "packaging" / "PotatoTime.spec")], cwd=root, env=build_env, check=True)
     directory = release / "PotatoTime"
-    for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md", "PRIVACY.md"):
+    for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "CONTRIBUTING.md"):
         shutil.copy2(root / filename, directory / filename)
+    shutil.copytree(root / "docs" / "images", directory / "docs" / "images", dirs_exist_ok=True)
+    if (root / "licenses").is_dir():
+        shutil.copytree(root / "licenses", directory / "licenses", dirs_exist_ok=True)
     (directory / "使用说明.txt").write_text(
         f"薯时 PotatoTime {__version__} by dz233 · 专注与学习日志\n双击 PotatoTime.exe 启动。请完整保留该文件夹。\n"
         "正计时开始前会提醒长时确认自动暂停；只有点击继续学习才恢复记录。结束时可修正实际停止时刻。\n"
@@ -51,7 +54,7 @@ def main():
         "关闭主窗口默认收至托盘；托盘右键菜单可退出。\n"
         "提醒在应用运行时有效；睡眠或退出后重新打开会提示错过事项。\n"
         "数据保存于 Windows 用户应用数据目录，设置页面可查看路径及导出备份。\n"
-        "AI 和 DSH 尚未启用。\n", encoding="utf-8")
+        "完整使用说明见 README.md。\n", encoding="utf-8")
     archive = release / f"PotatoTime-Windows-x64-v{__version__}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         for path in directory.rglob("*"):
