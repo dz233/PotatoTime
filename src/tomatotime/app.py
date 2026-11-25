@@ -18,6 +18,7 @@ from .audio import Audio
 from .controller import Controller
 from .storage import Store
 from .window import MainWindow
+from .branding import APP_NAME, DATA_APPLICATION, DATA_ORGANIZATION
 
 
 def load_fonts():
@@ -43,15 +44,16 @@ class PowerEvents(QAbstractNativeEventFilter):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="TomatoTime 本地番茄钟")
+    parser = argparse.ArgumentParser(description=APP_NAME + " 本地计时与学习日志")
     parser.add_argument("--data-dir", type=Path, help="使用独立数据目录（开发／测试）")
     parser.add_argument("--no-tray", action="store_true")
     parser.add_argument("--no-single-instance", action="store_true")
     parser.add_argument("--smoke-exit", type=int, help="指定毫秒后退出，用于启动验证")
     args = parser.parse_args(argv)
     app = QApplication([sys.argv[0]])
-    app.setApplicationName("TomatoTime")
-    app.setOrganizationName("TomatoTime")
+    app.setApplicationName(DATA_APPLICATION)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setOrganizationName(DATA_ORGANIZATION)
     app.setQuitOnLastWindowClosed(False)
     load_fonts()
     directory = (args.data_dir or Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))).resolve()

@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as directory:
     in_modal(window.choose_tasks, choose)
     assert window.selected_tasks == [a, b]
     window.free_mode.setChecked(True)
-    window.start_focus()
+    in_modal(window.start_focus, lambda dialog: dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).click())
     parent = ctrl.segment_id
     assert ctrl.timer.active and ctrl.next_task is None
     clock.advance(3)
@@ -113,6 +113,8 @@ with tempfile.TemporaryDirectory() as directory:
         dialog = QApplication.activeModalWidget()
         if isinstance(dialog, QMessageBox):
             QTest.mouseClick(dialog.button(QMessageBox.StandardButton.Yes), Qt.MouseButton.LeftButton)
+        elif dialog and dialog.objectName() == "countupEndForm":
+            dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).click()
     QTimer.singleShot(40, confirm_end)
     QTest.mouseClick(window.mini_stop, Qt.MouseButton.LeftButton)
     assert not ctrl.timer.active, "迷你结束按钮需实际结束本次计时"

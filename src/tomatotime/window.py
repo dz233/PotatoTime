@@ -20,6 +20,9 @@ from .core import Config, LABELS, day_seconds, minutes, now, parse
 from .allocation import assignments, effective_before, references, task_title
 from .widgets import DesktopNotice, Form, Ring, HeightHandle, icon, theme
 from . import __version__
+from .branding import APP_NAME, APP_TITLE
+from .themes import THEMES
+from .quotes import QuoteClient
 
 
 def label(text, name=None):
@@ -72,11 +75,12 @@ class MainWindow(QMainWindow):
         self.loaded_day = None
         self.notice_dialog = None
         self.notification_popup = None
+        self.countup_dialog = None
         self.notice_records = []
         self.mini = None
         self.tray = None
         self.selected_tasks = list(self.ctrl.task_ids)
-        self.setWindowTitle(f"TomatoTime {__version__} · 专注与学习日志")
+        self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(icon())
         self.resize(1180, 840)
         self.setMinimumSize(980, 680)
@@ -99,7 +103,10 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(175)
         navigation = QVBoxLayout(sidebar)
         navigation.setContentsMargins(12, 24, 12, 18)
-        navigation.addWidget(label("TomatoTime", "subheading"))
+        navigation.addWidget(label(APP_NAME, "subheading"))
+        byline = label("by dz233 · 专注与学习日志", "muted")
+        byline.setStyleSheet("font-size:11px")
+        navigation.addWidget(byline)
         navigation.addWidget(label("专注，也留下一点收获", "muted"))
         navigation.addSpacing(24)
         self.pages = QStackedWidget()
@@ -134,6 +141,10 @@ class MainWindow(QMainWindow):
         self.ctrl.message.connect(lambda text: self.statusBar().showMessage(text, 30000))
         self.audio.error.connect(lambda text: self.statusBar().showMessage(text, 15000))
         self.ctrl.sound.connect(self.audio.queue)
+        self.ctrl.countup_notice.connect(self.show_countup_notice)
+        self.quotes = QuoteClient(self.store, self, network=auto_tick)
+        self.quotes.refreshed.connect(self.set_quote)
+        self.quotes.refresh()
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self.tick)
         if auto_tick:
@@ -141,7 +152,7 @@ class MainWindow(QMainWindow):
         self.tray = None
         if not no_tray and QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = QSystemTrayIcon(icon(), self)
-            self.tray.setToolTip("TomatoTime")
+            self.tray.setToolTip(APP_NAME)
             menu = QMenu(self)
             menu.addAction("打开窗口", self.reveal)
             menu.addAction("暂停／继续", lambda: self.guard(self.toggle_pause))
@@ -161,6 +172,8 @@ class MainWindow(QMainWindow):
         if self.ctrl.recovery:
             self.navigate(1)
             self.statusBar().showMessage("发现未完成计划，已恢复为暂停状态；关闭期间未计入专注。可继续或结束。", 60000)
+            if self.ctrl.timer.check_pending:
+                QTimer.singleShot(0, lambda: self.show_countup_notice("countup_check"))
         if self.ctrl.last_note:
             self.bind_note(self.ctrl.last_note)
 
@@ -178,7 +191,8 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(26, 24, 26, 24)
         layout.setSpacing(16)
         layout.addWidget(label(title, "heading"))
-        layout.addWidget(label(subtitle, "muted"))
+        if subtitle:
+            layout.addWidget(label(subtitle, "muted"))
         scroll.setWidget(content)
         self.pages.addWidget(scroll)
         return layout
@@ -191,7 +205,14 @@ class MainWindow(QMainWindow):
             self.refresh_history()
 
     def create_today(self):
-        layout = self.page("今天，准备做些什么？", "先写计划，再开始专注。时间自动记录，感想可以慢慢补。")
+        layout = self.page("今天，准备做些什么？", None)
+        quote_row = QHBoxLayout()
+        self.quote_label = label("", "muted")
+        self.quote_label.setTextFormat(Qt.TextFormat.PlainText)
+        quote_row.addWidget(self.quote_label, 1)
+        self.quote_button = button("换一句", lambda: self.quotes.refresh(True))
+        quote_row.addWidget(self.quote_button)
+        layout.addLayout(quote_row)
         toolbar = QHBoxLayout()
         self.day_picker = QDateEdit(QDate.currentDate())
         self.day_picker.setCalendarPopup(True)
@@ -351,6 +372,7 @@ class MainWindow(QMainWindow):
         self.phase_label = label("准备开始", "subheading")
         inner.addWidget(self.phase_label)
         self.ring = Ring()
+        self.ring.setMaximumHeight(340)
         inner.addWidget(self.ring, 1)
         self.next_label = label("", "muted")
         inner.addWidget(self.next_label)
@@ -371,10 +393,18 @@ class MainWindow(QMainWindow):
         note_actions.addWidget(button("随手记", self.quick_note))
         note_actions.addWidget(button("本次总结", lambda: self.show_session_summary(self.ctrl.session_id, True) if self.ctrl.session_id and not self.ctrl.timer.active else None))
         inner.addLayout(note_actions)
-        columns.addWidget(box, 1)
+        columns.addWidget(box, 1, Qt.AlignmentFlag.AlignTop)
         right = QVBoxLayout()
         box, inner = card()
         inner.addWidget(label("本次计划", "subheading"))
+        modes = QHBoxLayout()
+        self.mode_buttons = [button("番茄计时", lambda: self.free_mode.setChecked(False)),
+                             button("正计时", lambda: self.free_mode.setChecked(True))]
+        for item in self.mode_buttons:
+            item.setObjectName("mode")
+            item.setCheckable(True)
+            modes.addWidget(item)
+        inner.addLayout(modes)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
@@ -384,7 +414,9 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.tasks_button, 0, 0, 1, 3)
         grid.addWidget(label("当前记录任务", "muted"), 1, 0)
         grid.addWidget(self.task_combo, 1, 1, 1, 2)
-        defaults = Config(**self.store.get("timer_defaults", asdict(Config())))
+        legacy = self.store.get("timer_defaults", asdict(Config()))
+        defaults = Config(**self.store.get("pomodoro_defaults", legacy))
+        countup = Config(**self.store.get("countup_defaults", legacy))
         self.focus_minutes = self.duration_spin(defaults.focus / 60)
         self.short_minutes = self.duration_spin(defaults.short / 60)
         self.long_minutes = self.duration_spin(defaults.long / 60)
@@ -396,30 +428,48 @@ class MainWindow(QMainWindow):
         self.long_every.setValue(defaults.long_every)
         self.long_enabled = QCheckBox("开启长休息")
         self.long_enabled.setChecked(defaults.long_enabled)
-        self.free_mode = QCheckBox("自由计时")
-        self.free_mode.setChecked(defaults.free)
+        self.free_mode = QCheckBox("正计时", self)
+        self.free_mode.setChecked(bool(legacy.get("free")))
+        self.free_mode.hide()
         for col, (title, widget) in enumerate((("专注／分钟", self.focus_minutes), ("短休息／分钟", self.short_minutes), ("番茄数量", self.cycles))):
             grid.addWidget(label(title, "muted"), 2, col)
             grid.addWidget(widget, 3, col)
         grid.addWidget(self.long_enabled, 4, 0, 1, 2)
-        grid.addWidget(self.free_mode, 4, 2)
         grid.addWidget(label("长休息间隔／个", "muted"), 5, 0)
         grid.addWidget(self.long_every, 6, 0)
         grid.addWidget(label("长休息／分钟", "muted"), 5, 1, 1, 2)
         grid.addWidget(self.long_minutes, 6, 1, 1, 2)
         self.timing_widgets = [grid.itemAt(i).widget() for i in range(grid.count()) if grid.getItemPosition(i)[0] >= 2]
         inner.addLayout(grid)
+        self.countup_settings = QWidget()
+        countup_layout = QFormLayout(self.countup_settings)
+        countup_layout.setContentsMargins(0, 0, 0, 0)
+        self.rest_enabled = QCheckBox("定期提醒休息")
+        self.rest_enabled.setChecked(countup.rest_reminder > 0)
+        self.rest_minutes = self.duration_spin(max(1, countup.rest_reminder / 60))
+        self.rest_minutes.setRange(1, 1440)
+        self.check_minutes = self.duration_spin(countup.check_every / 60)
+        self.check_minutes.setRange(1, 1440)
+        countup_layout.addRow(self.rest_enabled)
+        countup_layout.addRow("休息提醒间隔／分钟", self.rest_minutes)
+        countup_layout.addRow("长时确认间隔／分钟", self.check_minutes)
+        self.countup_warning = label("", "muted")
+        self.countup_warning.setObjectName("countupPauseWarning")
+        countup_layout.addRow(self.countup_warning)
+        inner.addWidget(self.countup_settings)
         self.estimate_label = label("", "muted")
         inner.addWidget(self.estimate_label)
         inner.addWidget(button("预约自动开始", lambda: self.reminder_form(schedule=True)))
         right.addWidget(box)
-        self.config_controls = [self.focus_minutes, self.short_minutes, self.long_minutes, self.cycles, self.long_every, self.long_enabled, self.free_mode]
+        self.config_controls = [self.focus_minutes, self.short_minutes, self.long_minutes, self.cycles, self.long_every, self.long_enabled, self.free_mode,
+                                self.rest_enabled, self.rest_minutes, self.check_minutes, *self.mode_buttons]
         for item in self.config_controls:
             if hasattr(item, "valueChanged"):
                 item.valueChanged.connect(lambda *_: self.estimate_plan())
             else:
                 item.toggled.connect(lambda *_: self.estimate_plan())
         box, inner = card()
+        box.setProperty("colorRole", "second")
         self.record_card = box
         self.note_title = label("这一段的记录", "subheading")
         inner.addWidget(self.note_title)
@@ -451,12 +501,25 @@ class MainWindow(QMainWindow):
 
     def config(self):
         return Config(self.focus_minutes.value() * 60, self.short_minutes.value() * 60, self.cycles.value(),
-                      self.long_enabled.isChecked(), self.long_every.value(), self.long_minutes.value() * 60, self.free_mode.isChecked())
+                      self.long_enabled.isChecked(), self.long_every.value(), self.long_minutes.value() * 60, self.free_mode.isChecked(),
+                      self.rest_minutes.value() * 60 if self.rest_enabled.isChecked() else 0, self.check_minutes.value() * 60)
+
+    def update_mode(self):
+        free, active = self.free_mode.isChecked(), self.ctrl.timer.active
+        for i, item in enumerate(self.mode_buttons):
+            item.setChecked(i == int(free))
+        for widget in self.timing_widgets:
+            widget.setVisible(not active and not free)
+        self.countup_settings.setVisible(not active and free)
+        self.rest_minutes.setEnabled(not active and self.rest_enabled.isChecked())
+        self.countup_warning.setText(f"注意：每累计 {self.check_minutes.value():g} 分钟的运行时间，长时确认会自动暂停计时。\n"
+                                    "即使你仍在学习，也需要回来点击“继续学习”才会继续记录。开始前会再次提醒。")
 
     def estimate_plan(self):
+        self.update_mode()
         config = self.config()
         end = self.ctrl.clock.now() + timedelta(seconds=config.total())
-        self.estimate_label.setText("自由计时，结束时记录实际投入。" if config.free else
+        self.estimate_label.setText("正计时从零累计，暂停不计入专注；结束时可以修正实际停止时间。" if config.free else
             f"预计总计 {minutes(config.total())}，现在开始约 {end:%H:%M} 结束。\n长休息替代短休息，最后一个番茄直接完成。")
         if not self.ctrl.timer.active:
             self.long_every.setEnabled(config.long_enabled and not config.free)
@@ -496,17 +559,107 @@ class MainWindow(QMainWindow):
 
     def start_focus(self):
         self.flush_note()
+        if self.free_mode.isChecked():
+            warning = Form("正计时开始前提示", self)
+            warning.setObjectName("countupStartWarning")
+            warning.resize(540, 310)
+            warning.form.addRow(label("长时确认会自动暂停计时", "subheading"))
+            warning.form.addRow(label(self.countup_warning.text()))
+            warning.form.addRow(label("如果暂时不看电脑屏幕，请记住这一规则；等待确认的时间不会自动计入专注。", "muted"))
+            warning.buttons.button(warning.buttons.StandardButton.Ok).setText("我已了解，开始正计时")
+            if not warning.exec():
+                return
         chosen = self.selected_tasks or ([self.task_combo.currentData()] if self.task_combo.currentData() else [])
         self.ctrl.start(self.config(), self.task_combo.currentData(), task_ids=chosen)
         self.navigate(1)
 
     def toggle_pause(self):
         if self.ctrl.timer.active:
+            if self.ctrl.timer.check_pending:
+                self.show_countup_notice("countup_check")
+                return
             self.ctrl.resume() if self.ctrl.timer.paused else self.ctrl.pause()
 
     def stop_focus(self):
+        if self.ctrl.timer.active and self.ctrl.timer.kind == "free":
+            self.end_countup_form()
+            return
         if self.ctrl.timer.active and QMessageBox.question(self, "结束本次计划", "结束当前计划？已投入时间和记录会保存。") == QMessageBox.StandardButton.Yes:
             self.ctrl.stop()
+
+    def show_countup_notice(self, kind):
+        if not self.ctrl.timer.active or self.ctrl.timer.kind != "free":
+            return
+        check = kind == "countup_check"
+        if not check and not self.store.get("notifications", True):
+            return
+        if self.countup_dialog:
+            self.countup_dialog.close()
+        dialog = QDialog(self, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setObjectName("countupConfirm" if check else "countupRest")
+        dialog.setWindowTitle(APP_NAME + (" · 长时学习确认" if check else " · 休息提醒"))
+        dialog.resize(460, 250)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("还在学习吗？记得进行适当休息！" if check else "学了一段时间，休息一下吧。", "subheading"))
+        layout.addWidget(label(("计时已经暂停，等待确认的时间不计入专注。\n" if check else "计时仍在继续；选择去休息后才会暂停。\n")
+                              + f"本次已计入 {minutes(self.ctrl.timer.elapsed)}。"))
+        actions = QHBoxLayout()
+        def continue_learning():
+            if self.ctrl.timer.active and self.ctrl.timer.kind == "free" and self.ctrl.timer.paused:
+                self.ctrl.resume()
+            dialog.close()
+        actions.addWidget(button("继续学习", continue_learning, True))
+        if check:
+            actions.addWidget(button("没有学习了，结束任务", self.end_countup_form))
+        else:
+            actions.addWidget(button("去休息", lambda: (self.ctrl.pause(), dialog.close())))
+        layout.addLayout(actions)
+        if check:
+            layout.addWidget(label("若早已离开学习，可在结束时填写最后专注时间，扣除误计部分。关闭此窗口仍保持暂停。", "muted"))
+        self.countup_dialog = dialog
+        dialog.finished.connect(lambda _: setattr(self, "countup_dialog", None) if self.countup_dialog is dialog else None)
+        dialog.show()
+
+    def end_countup_form(self):
+        if not self.ctrl.timer.active or self.ctrl.timer.kind != "free":
+            return
+        self.flush_note()
+        was_paused = self.ctrl.timer.paused
+        if not was_paused:
+            self.ctrl.pause()
+        if self.countup_dialog:
+            self.countup_dialog.close()
+        record = self.store.one("segments", self.ctrl.segment_id)
+        fragments = self.ctrl.timer.fragments()
+        start = parse(record["start"])
+        limit = parse(fragments[-1]["end"]) if fragments else start
+        form = Form("结束正计时 · 修正实际专注", self)
+        form.setObjectName("countupEndForm")
+        form.form.addRow(label(f"开始：{start.astimezone():%Y-%m-%d %H:%M:%S}\n最后计入：{limit.astimezone():%Y-%m-%d %H:%M:%S}"))
+        end = form.date_time("最后专注到什么时候", limit, seconds=True)
+        end.setObjectName("countupEnd")
+        original_widget = end.dateTime().toPython()
+        def selected_end():
+            return limit if end.dateTime().toPython() == original_widget else end.dateTime().toPython().astimezone()
+        total = label("")
+        def calculate(*_):
+            total.setText(f"实际计入：{minutes(effective_before(fragments, selected_end()))}；暂停自动扣除。")
+        end.dateTimeChanged.connect(calculate)
+        calculate()
+        form.form.addRow(total)
+        content = form.text("做了什么（可选）", record["content"], True)
+        reflection = form.text("感想（可选）", record["reflection"], True)
+        form.form.addRow(label("默认保留所有已计入时间；若中途已经没有专注，请把上面的时间改为实际停止时刻。原记录可在历史中查看或撤销调整。", "muted"))
+        form.buttons.button(form.buttons.StandardButton.Ok).setText("修正并结束")
+        form.validate_with(lambda: self.ctrl.stop_countup(selected_end(), content.toPlainText(), reflection.toPlainText()))
+        accepted = form.exec()
+        if not accepted and self.ctrl.timer.active:
+            if self.ctrl.timer.check_pending:
+                self.show_countup_notice("countup_check")
+            elif not was_paused:
+                self.ctrl.resume()
 
     def quick_note(self):
         if self.ctrl.timer.active and self.ctrl.timer.kind in ("focus", "free"):
@@ -548,8 +701,7 @@ class MainWindow(QMainWindow):
         active = timer.active
         for item in self.config_controls:
             item.setEnabled(not active)
-        for widget in self.timing_widgets:
-            widget.setVisible(not active)
+        self.update_mode()
         self.start_button.setEnabled(not active)
         self.pause_button.setEnabled(active)
         self.pause_button.setText("继续" if timer.paused else "暂停")
@@ -558,10 +710,14 @@ class MainWindow(QMainWindow):
         self.skip_button.setEnabled(resting)
         self.extend_button.setEnabled(resting)
         if active:
-            title = f"{LABELS[timer.kind]} · 第 {timer.round}／{timer.config.cycles} 个"
+            title = LABELS[timer.kind] if timer.kind == "free" else f"{LABELS[timer.kind]} · 第 {timer.round}／{timer.config.cycles} 个"
             self.phase_label.setText(title + (" · 已暂停" if timer.paused else ""))
             if timer.kind in ("focus", "free"):
-                if timer.kind == "free" or timer.round >= timer.config.cycles:
+                if timer.kind == "free":
+                    next_text = ("已暂停，等待长时学习确认" if timer.check_pending else
+                                 (f"休息提醒 · 再运行 {minutes(max(0, timer.next_rest - timer.elapsed))}\n" if timer.config.rest_reminder else "")
+                                 + f"长时确认会暂停 · 再运行 {minutes(max(0, timer.next_check - timer.elapsed))}")
+                elif timer.round >= timer.config.cycles:
                     next_text = "这一段结束后完成本次计划"
                 else:
                     is_long = timer.config.long_enabled and (timer.completed + 1) % timer.config.long_every == 0
@@ -598,10 +754,16 @@ class MainWindow(QMainWindow):
         timer = self.ctrl.timer
         if timer.active:
             seconds, free = (timer.elapsed if timer.kind == "free" else timer.remaining), timer.kind == "free"
-            ratio = (timer.elapsed % 1500) / 1500 if free else timer.elapsed / timer.duration
+            if free:
+                interval = timer.config.rest_reminder or timer.config.check_every
+                deadline = timer.next_rest if timer.config.rest_reminder else timer.next_check
+                ratio = max(0, min(1, (timer.elapsed - (deadline - interval)) / interval))
+            else:
+                ratio = timer.elapsed / timer.duration
         else:
-            seconds, free, ratio = self.focus_minutes.value() * 60, False, 0
-        dark = self.store.get("dark", False)
+            free = self.free_mode.isChecked()
+            seconds, ratio = (0 if free else self.focus_minutes.value() * 60), 0
+        dark = self.theme_name()
         self.ring.update_time(seconds, ratio, free, dark)
         if self.mini:
             self.mini_ring.update_time(seconds, ratio, free, dark)
@@ -610,7 +772,7 @@ class MainWindow(QMainWindow):
             self.mini_pause.setEnabled(timer.active)
             self.mini_stop.setEnabled(timer.active)
         if self.tray:
-            self.tray.setToolTip(f"TomatoTime · {self.phase_label.text()} · {int(seconds) // 60:02}:{int(seconds) % 60:02}")
+            self.tray.setToolTip(f"{APP_NAME} · {self.phase_label.text()} · {int(seconds) // 60:02}:{int(seconds) % 60:02}")
 
     def tick(self):
         self.ctrl.tick()
@@ -767,10 +929,19 @@ class MainWindow(QMainWindow):
         if not record["end"]:
             return
         form = Form("按时间划分任务（原计时只计一次）", self)
-        form.resize(760, 480)
+        form.resize(940, 520)
         start, finish = parse(record["start"]), parse(record["end"])
         form.form.addRow(label(f"原时段 {start.astimezone():%Y-%m-%d %H:%M:%S} — {finish.astimezone():%H:%M:%S}\n有效专注 {minutes(record['seconds'])}；暂停会自动扣除。请确认分界时间后保存。", "muted"))
         allocation_table = table(("开始", "结束／分界", "任务", "有效投入"))
+        allocation_table.setObjectName("allocationTable")
+        allocation_table.setStyleSheet("QTableWidget::item {padding:3px;}")
+        allocation_table.verticalHeader().setMinimumSectionSize(44)
+        allocation_table.verticalHeader().setDefaultSectionSize(48)
+        header = allocation_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         allocation_table.setMinimumHeight(190)
         form.form.addRow(allocation_table)
         tasks = self.available_tasks(record)
@@ -794,8 +965,20 @@ class MainWindow(QMainWindow):
             for title, value in entries:
                 task.addItem(title, value)
             task.setCurrentIndex(max(0, task.findData(task_id)))
+            task.setMinimumWidth(170)
+            task.currentTextChanged.connect(task.setToolTip)
+            task.setToolTip(task.currentText())
             allocation_table.setCellWidget(row, 1, boundary)
             allocation_table.setCellWidget(row, 2, task)
+            allocation_table.setColumnWidth(1, max(230, boundary.sizeHint().width() + 18))
+            def size_row():
+                height = max(boundary.sizeHint().height(), task.sizeHint().height(), boundary.minimumSizeHint().height(), task.minimumSizeHint().height())
+                for index in range(allocation_table.rowCount()):
+                    if allocation_table.cellWidget(index, 1) is boundary:
+                        allocation_table.setRowHeight(index, max(48, height + 12))
+                        break
+            size_row()
+            QTimer.singleShot(0, size_row)
             boundaries.append((boundary, task))
             boundary.dateTimeChanged.connect(refresh_amounts)
         configured = assignments(record)
@@ -809,6 +992,7 @@ class MainWindow(QMainWindow):
         else:
             add_row(finish, references(record)[0]["id"] if references(record) else None)
         boundaries[-1][0].setReadOnly(True)
+        boundaries[-1][0].setToolTip("最后一行固定为原时段结束；修改原结束时间请使用历史中的“修正时间”。")
         refresh_amounts()
         def add_boundary():
             last_time, last_task = boundaries[-1]
@@ -1084,9 +1268,16 @@ class MainWindow(QMainWindow):
         sound = form.choice("音效", sounds, existing["sound"] if existing else "default")
         if schedule:
             form.form.addRow(label("使用当前专注参数；到点已有计划时跳过。\n应用需保持运行，收至托盘也有效。", "muted"))
+            scheduled = Config(**{k: v for k, v in json.loads(existing["config"]).items() if not k.startswith("_")}) if existing else self.config()
+            if scheduled.free:
+                acknowledged = form.check(f"我已了解：预约正计时每 {scheduled.check_every / 60:g} 分钟会因长时确认自动暂停，需回到电脑确认。")
+                form.buttons.button(form.buttons.StandardButton.Ok).setEnabled(False)
+                acknowledged.toggled.connect(form.buttons.button(form.buttons.StandardButton.Ok).setEnabled)
         if form.exec():
             def save():
                 config = json.loads(existing["config"]) if existing and schedule else asdict(self.config()) if schedule else {}
+                if schedule and scheduled.free:
+                    config["_pause_acknowledged"] = True
                 if schedule and not existing:
                     config["_task_ids"] = list(self.selected_tasks)
                 self.ctrl.add_reminder(title.text(), due.dateTime().toPython().astimezone(), note.toPlainText(), task.currentData(),
@@ -1158,7 +1349,7 @@ class MainWindow(QMainWindow):
         if not self.notice_dialog:
             dialog = QDialog(self, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
             dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-            dialog.setWindowTitle("TomatoTime · 到时间了")
+            dialog.setWindowTitle(APP_NAME + " · 到时间了")
             dialog.resize(500, 380)
             layout = QVBoxLayout(dialog)
             layout.addWidget(label("到时间了", "heading"))
@@ -1210,10 +1401,12 @@ class MainWindow(QMainWindow):
         layout = self.page("设置", "让它适合你的专注习惯。")
         box, inner = card()
         inner.addWidget(label("外观与窗口", "subheading"))
-        self.dark_check = QCheckBox("深色模式")
-        self.dark_check.setChecked(self.store.get("dark", False))
-        self.dark_check.toggled.connect(lambda value: (self.store.set("dark", value), self.apply_theme()))
-        inner.addWidget(self.dark_check)
+        self.theme_combo = QComboBox()
+        for key, colors in THEMES.items():
+            self.theme_combo.addItem(colors["name"], key)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self.theme_name())))
+        self.theme_combo.currentIndexChanged.connect(lambda _: (self.store.set("theme", self.theme_combo.currentData()), self.apply_theme()))
+        inner.addWidget(self.theme_combo)
         self.close_to_tray = QCheckBox("关闭主窗口时收至托盘，继续计时和提醒")
         self.close_to_tray.setChecked(self.store.get("close_to_tray", True))
         self.close_to_tray.toggled.connect(lambda value: self.store.set("close_to_tray", value))
@@ -1223,6 +1416,26 @@ class MainWindow(QMainWindow):
         notifications.toggled.connect(lambda value: self.store.set("notifications", value))
         inner.addWidget(notifications)
         inner.addWidget(label("应用退出或电脑睡眠时不保证准时提醒，重新打开后会提示错过事项。", "muted"))
+        layout.addWidget(box)
+        box, inner = card()
+        box.setProperty("colorRole", "third")
+        inner.addWidget(label("每日一言", "subheading"))
+        quote_enabled = QCheckBox("联网获取句子（失败时使用本地句子）")
+        quote_enabled.setChecked(self.store.get("quotes_enabled", True))
+        quote_mode = QComboBox()
+        quote_mode.addItem("每日一句", "daily")
+        quote_mode.addItem("每次启动随机", "random")
+        quote_mode.setCurrentIndex(max(0, quote_mode.findData(self.store.get("quote_mode", "daily"))))
+        def quote_settings():
+            self.store.set("quotes_enabled", quote_enabled.isChecked())
+            self.store.set("quote_mode", quote_mode.currentData())
+            if hasattr(self, "quotes"):
+                self.quotes.refresh()
+        quote_enabled.toggled.connect(quote_settings)
+        quote_mode.currentIndexChanged.connect(quote_settings)
+        inner.addWidget(quote_enabled)
+        inner.addWidget(quote_mode)
+        inner.addWidget(label("使用 UAPI 的中文句子；仅获取句子，不发送学习记录。每日模式会缓存。API Key 服务接入可在后续版本扩展。", "muted"))
         layout.addWidget(box)
         box, inner = card()
         inner.addWidget(label("音效", "subheading"))
@@ -1344,10 +1557,20 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("每日归档已启用：" + folder, 15000)
 
     def apply_theme(self):
-        self.setStyleSheet(theme(self.store.get("dark", False)))
+        QApplication.instance().setStyleSheet(theme(self.theme_name()))
+        self.setStyleSheet(theme(self.theme_name()))
         if self.mini:
             self.mini.setStyleSheet(self.styleSheet())
         self.update_clock()
+
+    def theme_name(self):
+        return self.store.get("theme") or ("dark" if self.store.get("dark", False) else "light")
+
+    def set_quote(self, item):
+        text = item["content"]
+        self.quote_label.setText(text[:140] + ("…" if len(text) > 140 else "") + "\n" + " · ".join(filter(None, (item.get("author"), item.get("source")))))
+        self.quote_label.setToolTip(text)
+        self.quote_button.setEnabled(self.store.get("quotes_enabled", True))
 
     def set_pinned(self, value):
         self.store.set("pinned", value)
@@ -1361,7 +1584,7 @@ class MainWindow(QMainWindow):
     def show_mini(self):
         if not self.mini:
             self.mini = QWidget(None, Qt.WindowType.Window)
-            self.mini.setWindowTitle("TomatoTime · 迷你")
+            self.mini.setWindowTitle(APP_NAME + " · 迷你")
             self.mini.setWindowIcon(icon())
             self.mini.resize(290, 330)
             layout = QVBoxLayout(self.mini)
@@ -1546,6 +1769,9 @@ class MainWindow(QMainWindow):
             if self.mini:
                 self.store.set("mini_geometry", bytes(self.mini.saveGeometry()).hex())
         self.quitting = True
+        self.quotes.close()
+        if self.countup_dialog:
+            self.countup_dialog.close()
         if self.notification_popup:
             self.notification_popup.dismiss()
         self.audio.close()

@@ -226,6 +226,32 @@ class Store:
         previous = history.pop()["record"]
         previous.pop("id")
         self.update("segments", identity, **previous, revisions=json.dumps(history, ensure_ascii=False))
+        if previous.get("session_id") and previous["kind"] == "free" and previous.get("end"):
+            self.update("sessions", previous["session_id"], end=previous["end"])
+
+    def trim_countup(self, identity, end, content=None, reflection=None):
+        record = self.one("segments", identity)
+        if not record or record["kind"] != "free" or not record["end"]:
+            raise ValueError("只能修正已结束的正计时记录")
+        if not parse(record["start"]) <= end <= parse(record["end"]):
+            raise ValueError("最后专注时间需位于原计时区间内")
+        fragments = []
+        for fragment in json.loads(record["intervals"]):
+            first, last = parse(fragment["start"]), parse(fragment["end"])
+            edge = min(last, end)
+            if edge > first:
+                fragments.append({"start": stamp(first), "end": stamp(edge),
+                                  "seconds": fragment["seconds"] * (edge - first).total_seconds() / (last - first).total_seconds()})
+        seconds = sum(fragment["seconds"] for fragment in fragments)
+        allocations = []
+        for allocation in json.loads(record["allocations"]):
+            if allocation["from"] >= seconds:
+                continue
+            allocations.append({**allocation, "to": min(seconds, allocation["to"] if allocation["to"] is not None else seconds)})
+        self.revise_segment(identity, "正计时结束：扣除停止专注后的误计尾段", end=stamp(end), seconds=seconds,
+                            intervals=json.dumps(fragments), allocations=json.dumps(allocations, ensure_ascii=False),
+                            content=record["content"] if content is None else content,
+                            reflection=record["reflection"] if reflection is None else reflection, source="corrected")
 
     def complete_task(self, identity, completed=True):
         task = self.one("tasks", identity)
@@ -317,7 +343,7 @@ class Store:
     def restore(self, path: Path) -> None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if data.get("version") not in (1, 2) or set(data.get("tables", {})) != set(TABLES):
-            raise ValueError("不是支持的 TomatoTime 备份")
+            raise ValueError("不是支持的 PotatoTime / TomatoTime 备份")
         for table in TABLES:
             columns = {r["name"] for r in self.rows(f"PRAGMA table_info({table})")}
             defaults = {"segments": {"tasks": "[]", "allocations": "[]", "allocation_mode": "auto", "revisions": "[]"}, "sessions": {"tasks": "[]", "activities": ""}}.get(table, {})

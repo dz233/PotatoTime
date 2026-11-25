@@ -36,8 +36,14 @@ class Config:
     long_every: int = 4
     long: float = 900
     free: bool = False
+    rest_reminder: float = 2700
+    check_every: float = 7200
 
     def validate(self) -> None:
+        if self.free:
+            if self.rest_reminder < 0 or self.check_every <= 0:
+                raise ValueError("休息提醒可设为零关闭，长时确认间隔必须大于零")
+            return
         if min(self.focus, self.short, self.long) <= 0:
             raise ValueError("时长必须大于零")
         if not 1 <= self.cycles <= 99 or not 1 <= self.long_every <= 99:
@@ -66,6 +72,9 @@ class Timer:
         self.duration = self.config.focus
         self.intervals: list[dict] = []
         self.fragment: dict | None = None
+        self.next_rest = self.config.rest_reminder
+        self.next_check = self.config.check_every
+        self.check_pending = False
         self.last_mono = self.clock.monotonic()
         self.last_wall = self.clock.now()
 
@@ -74,6 +83,8 @@ class Timer:
         self.config = config
         self.active, self.paused = True, False
         self.round, self.completed = 1, 0
+        self.next_rest, self.next_check = config.rest_reminder, config.check_every
+        self.check_pending = False
         self.begin("free" if config.free else "focus", config.focus)
 
     def begin(self, kind: str, duration: float) -> None:
@@ -107,6 +118,14 @@ class Timer:
             self.fragment["end"] = stamp(parse(self.fragment["start"]) + timedelta(seconds=self.fragment["seconds"]))
             self.elapsed += step
         self.last_mono, self.last_wall = mono, wall
+        if self.kind == "free":
+            if self.elapsed >= self.next_check:
+                self.pause(update=False)
+                self.check_pending = True
+                return "countup_check"
+            if self.config.rest_reminder and self.elapsed >= self.next_rest:
+                self.next_rest = (int(self.elapsed / self.config.rest_reminder) + 1) * self.config.rest_reminder
+                return "countup_rest"
         return "boundary" if self.kind != "free" and self.remaining <= 0.000001 else None
 
     def fragments(self) -> list[dict]:
@@ -121,6 +140,11 @@ class Timer:
         return event
 
     def resume(self) -> None:
+        if self.kind == "free":
+            if self.check_pending:
+                self.next_check = self.elapsed + self.config.check_every
+                self.check_pending = False
+            self.next_rest = self.elapsed + self.config.rest_reminder
         self.paused = False
         self.anchor()
 
@@ -140,7 +164,8 @@ class Timer:
     def snapshot(self) -> dict:
         return {"config": asdict(self.config), "active": self.active, "paused": self.paused,
                 "kind": self.kind, "round": self.round, "completed": self.completed,
-                "elapsed": self.elapsed, "duration": self.duration, "intervals": self.fragments()}
+                "elapsed": self.elapsed, "duration": self.duration, "intervals": self.fragments(),
+                "next_rest": self.next_rest, "next_check": self.next_check, "check_pending": self.check_pending}
 
     def restore(self, data: dict) -> None:
         self.config = Config(**data["config"])
@@ -148,6 +173,9 @@ class Timer:
         for field in ("active", "kind", "round", "completed", "elapsed", "duration"):
             setattr(self, field, data[field])
         self.intervals, self.fragment = data["intervals"], None
+        self.next_rest = data.get("next_rest", self.elapsed + self.config.rest_reminder)
+        self.next_check = data.get("next_check", self.elapsed + self.config.check_every)
+        self.check_pending = data.get("check_pending", False)
         self.paused = True
         self.anchor()
 
@@ -188,7 +216,7 @@ def next_due(due: datetime, repeat: str, weekdays: list[int], after: datetime) -
     raise ValueError("无法计算下一次提醒")
 
 
-LABELS = {"focus": "专注", "free": "自由专注", "short": "短休息", "long": "长休息"}
+LABELS = {"focus": "专注", "free": "正计时", "short": "短休息", "long": "长休息"}
 
 
 def minutes(seconds: float) -> str:
