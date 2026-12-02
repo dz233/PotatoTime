@@ -66,7 +66,7 @@ def main() -> int:
             raise RuntimeError("SQLite 读写检查失败")
 
     app = QApplication([sys.argv[0]])
-    app.setApplicationName("TomatoTime Environment Check")
+    app.setApplicationName("PotatoTime Environment Check")
 
     # 离屏平台不一定自动发现 Windows 字体，显式加载用于检查的字体。
     windows_fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"

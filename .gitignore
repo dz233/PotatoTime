@@ -11,4 +11,9 @@ build/
 dist/
 .env
 .env.*
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+before-restore-*.json
 artifacts/

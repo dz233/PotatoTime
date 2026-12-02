@@ -1,0 +1,20 @@
+name: Build Windows artifact
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.13'
+      - run: uv sync --locked --group packaging
+      - run: uv run --locked --group packaging python scripts/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PotatoTime-Windows-${{ github.sha }}
+          path: dist/v*/PotatoTime-Windows-x64-v*.zip
+          if-no-files-found: error

@@ -21,8 +21,8 @@ if any("poppler" in entry[1].lower() or "anaconda" in entry[1].lower() for entry
     raise RuntimeError("构建混入外部运行库，请检查隔离后的构建环境")
 pyz = PYZ(a.pure)
 exe = EXE(
-    pyz, a.scripts, [], exclude_binaries=True, name="TomatoTime", debug=False,
+    pyz, a.scripts, [], exclude_binaries=True, name="PotatoTime", debug=False,
     bootloader_ignore_signals=False, strip=False, upx=False, console=False,
-    icon=str(project / "artifacts" / "tomatotime.ico"),
+    icon=str(project / "artifacts" / "potatotime.ico"),
 )
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="TomatoTime")
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="PotatoTime")

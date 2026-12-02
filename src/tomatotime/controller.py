@@ -21,6 +21,7 @@ class Controller(QObject):
     notices = Signal(list)
     message = Signal(str)
     sound = Signal(str, str)
+    countup_notice = Signal(str)
 
     def __init__(self, store: Store, clock: Clock | None = None):
         super().__init__()
@@ -53,6 +54,7 @@ class Controller(QObject):
         self.session_id = self.store.add("sessions", task_id=self.next_task, task_name=task["title"] if task else "",
                                          start=stamp(self.clock.now()), status="running", config=json.dumps(asdict(config)), tasks=json.dumps(tasks, ensure_ascii=False))
         self.store.set("timer_defaults", asdict(config))
+        self.store.set("countup_defaults" if config.free else "pomodoro_defaults", asdict(config))
         self.new_segment()
         self.save()
         self.changed.emit()
@@ -174,6 +176,12 @@ class Controller(QObject):
             self.save()
             self.phase_changed.emit()
             self.message.emit("检测到睡眠、时钟变化或较长中断，已暂停；中断时间未计入专注。确认后可继续。")
+        elif event in ("countup_rest", "countup_check"):
+            self.save()
+            self.phase_changed.emit()
+            self.changed.emit()
+            self.sound.emit("reminder" if event == "countup_check" else "break_start", "default")
+            self.countup_notice.emit(event)
         if self.timer.active and self.clock.monotonic() - self.last_saved >= 5:
             self.save()
             self.changed.emit()
@@ -202,6 +210,31 @@ class Controller(QObject):
         self.save()
         self.changed.emit()
         self.phase_changed.emit()
+        self.session_finished.emit(self.session_id)
+
+    def stop_countup(self, end, content=None, reflection=None):
+        self.tick()
+        if not self.timer.active or self.timer.kind != "free":
+            raise ValueError("当前没有运行中的正计时")
+        record = self.store.one("segments", self.segment_id)
+        fragments = self.timer.fragments()
+        limit = parse(fragments[-1]["end"]) if fragments else parse(record["start"])
+        if not parse(record["start"]) <= end <= limit:
+            raise ValueError("最后专注时间需介于开始时间和最后计入时间之间")
+        self.timer.pause(update=False)
+        self.finish_segment()
+        self.timer.active = False
+        self.store.trim_countup(self.segment_id, end, content, reflection)
+        corrected = self.store.one("segments", self.segment_id)
+        self.timer.elapsed = corrected["seconds"]
+        self.timer.intervals, self.timer.fragment = json.loads(corrected["intervals"]), None
+        self.timer.check_pending = False
+        self.store.update("sessions", self.session_id, end=stamp(end), status="complete")
+        self.save()
+        self.note_ready.emit(self.segment_id)
+        self.sound.emit("complete", "default")
+        self.phase_changed.emit()
+        self.changed.emit()
         self.session_finished.emit(self.session_id)
 
     def skip_rest(self):
@@ -264,7 +297,11 @@ class Controller(QObject):
                         try:
                             configured = json.loads(reminder["config"])
                             task_ids = configured.pop("_task_ids", None)
-                            self.start(Config(**configured), reminder["task_id"], automatic=True, task_ids=task_ids)
+                            acknowledged = configured.pop("_pause_acknowledged", False)
+                            config = Config(**configured)
+                            if config.free and not acknowledged:
+                                raise ValueError("预约正计时已跳过：请先编辑预约，确认长时学习提醒会自动暂停计时。")
+                            self.start(config, reminder["task_id"], automatic=True, task_ids=task_ids)
                             state = "started"
                         except ValueError as error:
                             self.message.emit(str(error))

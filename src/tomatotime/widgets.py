@@ -11,37 +11,12 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem
 from PySide6.QtWidgets import QApplication, QScrollArea, QPushButton
 
 from .core import now
+from .themes import palette, stylesheet
+from .branding import APP_NAME
 
 
 def theme(dark=False):
-    bg, card, text, muted, line = ("#171b24", "#222835", "#edf0f7", "#a5afc1", "#394254") if dark else ("#f3f5fa", "#ffffff", "#252c39", "#657187", "#e2e7f0")
-    return f"""
-    QWidget {{font-family: 'Microsoft YaHei UI'; font-size: 13px; color:{text};}}
-    QMainWindow, QDialog {{background:{bg};}}
-    QWidget#sidebar {{background:{card}; border-right:1px solid {line};}}
-    QFrame#card, QWidget#card {{background:{card}; border:1px solid {line}; border-radius:14px;}}
-    QLabel#heading {{font-size:26px; font-weight:600;}}
-    QLabel#subheading {{font-size:17px; font-weight:600;}}
-    QLabel#muted {{color:{muted};}}
-    QLabel#stat {{font-size:24px; font-weight:600; color:#1681df;}}
-    QPushButton {{background:{card}; border:1px solid {line}; border-radius:7px; padding:8px 14px;}}
-    QPushButton:hover {{border-color:#1681df; background:{'#29374b' if dark else '#edf5ff'};}}
-    QPushButton:disabled {{color:{muted};}}
-    QPushButton#primary {{background:#0078d4; color:white; border:none;}}
-    QPushButton#primary:hover {{background:#1686de;}}
-    QPushButton#primary:disabled {{background:#91abc8; color:#edf3fa;}}
-    QPushButton#nav {{text-align:left; padding:13px 20px; border:none; background:transparent;}}
-    QPushButton#nav:checked {{background:{'#29374b' if dark else '#e8f2ff'}; color:#1681df; font-weight:600;}}
-    QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateEdit, QDateTimeEdit {{background:{card}; border:1px solid {line}; border-radius:6px; padding:6px; selection-background-color:#0078d4;}}
-    QTableWidget, QTreeWidget, QListWidget {{background:{card}; border:1px solid {line}; border-radius:8px; alternate-background-color:{bg};}}
-    QHeaderView::section {{background:{bg}; border:none; padding:9px; color:{muted};}}
-    QTableWidget::item, QTreeWidget::item, QListWidget::item {{padding:7px;}}
-    QScrollArea {{border:none; background:transparent;}}
-    QScrollArea > QWidget > QWidget {{background:transparent;}}
-    QTabWidget::pane {{border:none;}}
-    QStatusBar {{background:{card}; color:{muted};}}
-    QToolTip {{background:{card}; color:{text}; border:1px solid {line};}}
-    """
+    return stylesheet(dark)
 
 
 def icon() -> QIcon:
@@ -71,7 +46,7 @@ class DesktopNotice(QDialog):
         super().__init__(parent, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setWindowTitle("TomatoTime · 提醒")
+        self.setWindowTitle(APP_NAME + " · 提醒")
         self.setWindowIcon(icon())
         self.setFixedWidth(360)
         layout = QVBoxLayout(self)
@@ -129,15 +104,16 @@ class Ring(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colors = palette(self.dark)
         side = min(self.width(), self.height()) - 28
         x, y = (self.width() - side) / 2, (self.height() - side) / 2
-        painter.setPen(QPen(QColor("#394254" if self.dark else "#edf0f6"), 8))
+        painter.setPen(QPen(QColor(colors["line"]), 8))
         painter.drawEllipse(int(x), int(y), int(side), int(side))
-        pen = QPen(QColor("#1681df"), 8)
+        pen = QPen(QColor(colors["accent"]), 8)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         painter.drawArc(int(x), int(y), int(side), int(side), 90 * 16, -int(min(1, self.ratio) * 360 * 16))
-        painter.setPen(QColor("#edf0f7" if self.dark else "#252c39"))
+        painter.setPen(QColor(colors["text"]))
         painter.setFont(QFont("Segoe UI", 27 if self.mini else 45))
         seconds = int(self.seconds if self.free else math.ceil(self.seconds))
         display = f"{seconds // 60:02d}:{seconds % 60:02d}" if seconds < 360000 else f"{seconds // 3600}h"
