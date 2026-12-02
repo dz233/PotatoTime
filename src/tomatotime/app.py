@@ -1,8 +1,6 @@
 """应用启动、单实例与 Windows 睡眠事件。"""
 
 import argparse
-import ctypes
-from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
@@ -22,6 +20,8 @@ from .branding import APP_NAME, DATA_APPLICATION, DATA_ORGANIZATION
 
 
 def load_fonts():
+    if sys.platform != "win32":
+        return
     fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     for name in ("segoeui.ttf", "msyh.ttc"):
         path = fonts / name
@@ -34,10 +34,12 @@ class PowerEvents(QAbstractNativeEventFilter):
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
+        from ctypes import wintypes
+        self.message_type = wintypes.MSG
 
     def nativeEventFilter(self, event_type, message):
-        if sys.platform == "win32":
-            msg = wintypes.MSG.from_address(int(message))
+        if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = self.message_type.from_address(int(message))
             if msg.message == 0x218 and msg.wParam == 4:  # WM_POWERBROADCAST / PBT_APMSUSPEND
                 self.controller.suspend()
         return False, 0
@@ -84,8 +86,9 @@ def main(argv=None):
                 socket.deleteLater()
             window.reveal()
         server.newConnection.connect(connected)
-    native = PowerEvents(controller)
-    app.installNativeEventFilter(native)
+    if sys.platform == "win32":
+        native = PowerEvents(controller)
+        app.installNativeEventFilter(native)
     def error_hook(exc_type, value, tb):
         log = "".join(traceback.format_exception(exc_type, value, tb))
         with (directory / "errors.log").open("a", encoding="utf-8") as stream:

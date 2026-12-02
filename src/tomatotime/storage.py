@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -12,7 +12,14 @@ from .core import day_seconds, now, parse, stamp, minutes, LABELS
 from .allocation import OverlapError, assignments, effective_before, references, task_title
 
 
-TABLES = ("tasks", "days", "sessions", "segments", "reminders", "occurrences", "settings")
+LEGACY_TABLES = ("tasks", "days", "sessions", "segments", "reminders", "occurrences", "settings")
+TABLES = ("task_plans", *LEGACY_TABLES, "deferred_items")
+ALLOCATION_DEFAULTS = {
+    "segments": {"tasks": "[]", "allocations": "[]", "allocation_mode": "auto", "revisions": "[]"},
+    "sessions": {"tasks": "[]", "activities": ""},
+}
+FOLLOWUP_COLUMNS = {"tasks": "plan_id", "reminders": "segment_id"}
+MAX_PLAN_DAYS = 3660
 
 
 class Store:
@@ -50,25 +57,35 @@ class Store:
         CREATE INDEX IF NOT EXISTS segments_start ON segments(start);
         """)
         self.db.commit()
-        additions = {"segments": {"tasks": "[]", "allocations": "[]", "allocation_mode": "auto", "revisions": "[]"},
-                     "sessions": {"tasks": "[]", "activities": ""}}
-        missing = [(table, field, default) for table, fields in additions.items()
-                   for field, default in fields.items() if field not in {r["name"] for r in self.rows(f"PRAGMA table_info({table})")}]
-        if missing:
-            if existed and any(self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("tasks", "sessions", "segments")):
-                backup = sqlite3.connect(self.directory / f"before-v0.2-{now():%Y%m%d-%H%M%S-%f}.sqlite3")
-                try:
-                    self.db.backup(backup)
-                finally:
-                    backup.close()
-            with self.db:
-                for table, field, default in missing:
-                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT DEFAULT '{default}'")
-                for table in ("segments", "sessions"):
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 3 and existed and any(self.db.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in LEGACY_TABLES):
+            backup = sqlite3.connect(self.directory / f"before-v0.2-{now():%Y%m%d-%H%M%S-%f}.sqlite3")
+            try:
+                self.db.backup(backup)
+            finally:
+                backup.close()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for table, fields in ALLOCATION_DEFAULTS.items():
+                columns = {r["name"] for r in self.rows(f"PRAGMA table_info({table})")}
+                for field, default in fields.items():
+                    if field not in columns:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT DEFAULT '{default}'")
+                if "tasks" not in columns:
                     for record in self.rows(f"SELECT * FROM {table} WHERE task_id IS NOT NULL"):
                         self.db.execute(f"UPDATE {table} SET tasks=? WHERE id=?", (json.dumps(references(record), ensure_ascii=False), record["id"]))
-        self.db.execute("PRAGMA user_version=2")
-        self.db.commit()
+            for table, field in FOLLOWUP_COLUMNS.items():
+                if field not in {r["name"] for r in self.rows(f"PRAGMA table_info({table})")}:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {field} INTEGER")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS task_plans (
+                id INTEGER PRIMARY KEY, start_day TEXT NOT NULL, end_day TEXT NOT NULL, title TEXT NOT NULL,
+                notes TEXT NOT NULL, estimate REAL NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS deferred_items (
+                id INTEGER PRIMARY KEY, text TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending')""")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_plan_day ON tasks(plan_id, day)")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS reminders_review ON reminders(segment_id) WHERE kind='review'")
+            if version < 3:
+                self.db.execute("PRAGMA user_version=3")
 
     def rows(self, sql: str, args=()) -> list[dict]:
         return [dict(row) for row in self.db.execute(sql, args)]
@@ -77,14 +94,19 @@ class Store:
         return next(iter(self.rows(f"SELECT * FROM {table} WHERE id=?", (identity,))), None)
 
     def add(self, table: str, **fields) -> int:
-        keys = list(fields)
         with self.db:
-            cursor = self.db.execute(f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})", list(fields.values()))
+            return self._insert(table, **fields)
+
+    def _insert(self, table: str, **fields) -> int:
+        cursor = self.db.execute(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})", list(fields.values()))
         return cursor.lastrowid
 
     def update(self, table: str, identity: int, **fields) -> None:
         with self.db:
-            self.db.execute(f"UPDATE {table} SET {','.join(key + '=?' for key in fields)} WHERE id=?", [*fields.values(), identity])
+            self._update(table, identity, **fields)
+
+    def _update(self, table: str, identity: int, **fields) -> None:
+        self.db.execute(f"UPDATE {table} SET {','.join(key + '=?' for key in fields)} WHERE id=?", [*fields.values(), identity])
 
     def get(self, key: str, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -105,23 +127,116 @@ class Store:
             self.db.execute(f"UPDATE days SET {','.join(key + '=?' for key in fields)} WHERE day=?", [*fields.values(), day])
 
     def tasks(self, day: str) -> list[dict]:
-        return self.rows("SELECT * FROM tasks WHERE day=? AND deleted=0 ORDER BY position,id", (day,))
+        return self.rows("""SELECT t.* FROM tasks t LEFT JOIN task_plans p ON p.id=t.plan_id
+            WHERE t.day=? AND t.deleted=0 AND (t.plan_id IS NULL OR t.status IN ('done','doing','carried')
+            OR (p.enabled=1 AND t.day BETWEEN p.start_day AND p.end_day)) ORDER BY t.position,t.id""", (day,))
 
     def add_task(self, day: str, title: str, notes="", estimate=0, status="todo") -> int:
         if not title.strip():
             raise ValueError("请输入任务名称")
-        return self.add("tasks", day=day, title=title.strip(), notes=notes, estimate=estimate, status=status, position=len(self.tasks(day)))
+        with self.db:
+            return self._insert_task(day, title.strip(), notes, estimate, status)
+
+    def _insert_task(self, day, title, notes="", estimate=0, status="todo"):
+        position = max((task["position"] for task in self.tasks(day)), default=-1) + 1
+        return self._insert("tasks", day=day, title=title, notes=notes, estimate=estimate, status=status, position=position)
+
+    def task_plan(self, task):
+        if task and task["plan_id"]:
+            return next(iter(self.rows("SELECT * FROM task_plans WHERE id=? AND enabled=1", (task["plan_id"],))), None)
+        return None
+
+    def save_task_plan(self, start: date, days: int, title: str, notes: str, estimate: float,
+                       status="todo", task_id=None):
+        title = title.strip()
+        if not title:
+            raise ValueError("请输入任务名称")
+        if not 1 <= days <= MAX_PLAN_DAYS or days - 1 > (date.max - start).days:
+            raise ValueError(f"计划需连续执行 1～{MAX_PLAN_DAYS} 天，结束日期需有效")
+        first, last = start.isoformat(), (start + timedelta(days=days - 1)).isoformat()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            task = self.one("tasks", task_id) if task_id else None
+            plan = self.task_plan(task)
+            template = dict(start_day=first, end_day=last, title=title, notes=notes, estimate=estimate)
+            if plan:
+                plan_id = plan["id"]
+                self._update("task_plans", plan_id, **template)
+                self.db.execute("UPDATE tasks SET title=?,notes=?,estimate=? WHERE plan_id=? AND day BETWEEN ? AND ?",
+                                (title, notes, estimate, plan_id, first, last))
+                self._update("tasks", task_id, title=title, notes=notes, estimate=estimate, status=status)
+            else:
+                plan_id = self._insert("task_plans", **template)
+                if task:
+                    day = task["day"] if first <= task["day"] <= last else first
+                    position = task["position"] if day == task["day"] else max(
+                        (item["position"] for item in self.tasks(day)), default=-1) + 1
+                    self._update("tasks", task_id, plan_id=plan_id, day=day, position=position,
+                                 title=title, notes=notes, estimate=estimate, status=status)
+            positions = {r["day"]: r["position"] for r in self.rows(
+                "SELECT day, MAX(position)+1 AS position FROM tasks WHERE day BETWEEN ? AND ? AND deleted=0 GROUP BY day",
+                (first, last))}
+            self.db.executemany("""INSERT INTO tasks(day,title,notes,estimate,status,position,plan_id)
+                VALUES (?,?,?,?,?,?,?) ON CONFLICT(plan_id,day) DO NOTHING""", (
+                (day, title, notes, estimate, status if not task and day == first else "todo", positions.get(day, 0), plan_id)
+                for day in ((start + timedelta(days=offset)).isoformat() for offset in range(days))))
+        return plan_id
+
+    def save_single_task(self, identity, title, notes, estimate, status):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            task = self.one("tasks", identity)
+            plan = self.task_plan(task)
+            if plan:
+                self._update("task_plans", plan["id"], enabled=0)
+            self._update("tasks", identity, plan_id=None, title=title, notes=notes, estimate=estimate, status=status)
 
     def carry(self, task_id: int) -> int:
         task = self.one("tasks", task_id)
         if not task or task["status"] in ("done", "carried"):
             raise ValueError("只可迁移未完成任务")
         target = (datetime.fromisoformat(task["day"]).date() + timedelta(days=1)).isoformat()
+        if task["plan_id"] and any(t["plan_id"] == task["plan_id"] for t in self.tasks(target)):
+            raise ValueError("同一长期计划在明天已有待办")
         with self.db:
             cursor = self.db.execute("INSERT INTO tasks(day,title,notes,estimate,status,position,origin_id) VALUES (?,?,?,?,?,?,?)",
                                      (target, task["title"], task["notes"], task["estimate"], "todo", len(self.tasks(target)), task["origin_id"] or task_id))
             self.db.execute("UPDATE tasks SET status='carried' WHERE id=?", (task_id,))
         return cursor.lastrowid
+
+    def deferred_items(self):
+        return self.rows("SELECT * FROM deferred_items WHERE status='pending' ORDER BY id")
+
+    def _claim_deferred(self, identity, status):
+        cursor = self.db.execute("UPDATE deferred_items SET status=? WHERE id=? AND status='pending'", (status, identity))
+        if cursor.rowcount == 0:
+            raise ValueError("这条想法已经处理")
+        return self.one("deferred_items", identity)
+
+    def finish_deferred(self, identity, task_day=None):
+        with self.db:
+            item = self._claim_deferred(identity, "task" if task_day else "done")
+            if task_day:
+                self._insert_task(task_day, item["text"])
+
+    def save_reminder(self, fields, identity=None, deferred_id=None):
+        with self.db:
+            if fields["kind"] == "review":
+                self.db.execute("BEGIN IMMEDIATE")
+                review = self.review_reminder(fields["segment_id"])
+                identity = review["id"] if review else None
+            if deferred_id is not None:
+                self._claim_deferred(deferred_id, "reminder")
+            if identity is None:
+                return self._insert("reminders", **fields)
+            self._update("reminders", identity, **fields)
+            if fields["kind"] == "review":
+                self.db.execute("""UPDATE occurrences SET status='rescheduled',snooze_due=NULL
+                    WHERE reminder_id=? AND status IN ('pending','snoozed','seen')""", (identity,))
+            return identity
+
+    def review_reminder(self, segment_id):
+        return next(iter(self.rows("SELECT * FROM reminders WHERE kind='review' AND segment_id=?", (segment_id,))), None)
 
     def segments(self, day: str) -> list[dict]:
         records = self.rows("SELECT * FROM segments ORDER BY start,id")
@@ -336,23 +451,31 @@ class Store:
         return "\n".join(lines)
 
     def backup(self, path: Path) -> None:
-        data = {"version": 2, "tables": {t: self.rows(f"SELECT * FROM {t}") for t in TABLES},
+        data = {"version": 3, "tables": {t: self.rows(f"SELECT * FROM {t}") for t in TABLES},
                 "audio": {p.name: base64.b64encode(p.read_bytes()).decode() for p in self.audio_dir.iterdir() if p.is_file()}}
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def restore(self, path: Path) -> None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if data.get("version") not in (1, 2) or set(data.get("tables", {})) != set(TABLES):
+        version = data.get("version")
+        expected = LEGACY_TABLES if version in (1, 2) else TABLES
+        if version not in (1, 2, 3) or set(data.get("tables", {})) != set(expected):
             raise ValueError("不是支持的 PotatoTime 备份")
+        if version < 3:
+            data["tables"].update(task_plans=[], deferred_items=[])
         for table in TABLES:
             columns = {r["name"] for r in self.rows(f"PRAGMA table_info({table})")}
-            defaults = {"segments": {"tasks": "[]", "allocations": "[]", "allocation_mode": "auto", "revisions": "[]"}, "sessions": {"tasks": "[]", "activities": ""}}.get(table, {})
+            defaults = ALLOCATION_DEFAULTS.get(table, {})
             if not isinstance(data["tables"][table], list):
                 raise ValueError("备份结构损坏")
             for row in data["tables"][table]:
-                if data["version"] == 1:
+                if not isinstance(row, dict):
+                    raise ValueError("备份结构损坏")
+                if version == 1:
                     for field, default in defaults.items():
                         row.setdefault(field, default)
+                if version < 3 and table in FOLLOWUP_COLUMNS:
+                    row[FOLLOWUP_COLUMNS[table]] = None
                 if set(row) != columns:
                     raise ValueError("备份结构损坏")
                 if table in ("segments", "sessions") and row["task_id"] and not json.loads(row["tasks"]):

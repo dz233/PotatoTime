@@ -16,7 +16,7 @@ def palette(value="light"):
 def stylesheet(value="light"):
     p = palette(value)
     return f"""
-    QWidget {{font-family:'Microsoft YaHei UI';font-size:13px;color:{p['text']};}}
+    QWidget {{font-size:13px;color:{p['text']};}}
     QMainWindow,QDialog {{background:{p['bg']};}}
     QWidget#sidebar {{background:{p['side']};border-right:1px solid {p['line']};}}
     QFrame#card,QWidget#card {{background:{p['card']};border:1px solid {p['line']};border-radius:14px;}}
@@ -36,6 +36,8 @@ def stylesheet(value="light"):
     QPushButton#nav:checked {{background:{p['hover']};color:{p['accent']};font-weight:600;}}
     QPushButton#mode:checked {{background:{p['hover']};color:{p['accent']};border:1px solid {p['accent']};font-weight:600;}}
     QLineEdit,QPlainTextEdit,QSpinBox,QDoubleSpinBox,QComboBox,QDateEdit,QDateTimeEdit {{background:{p['card']};border:1px solid {p['line']};border-radius:6px;padding:6px;selection-background-color:{p['accent']};}}
+    QCalendarWidget, QCalendarWidget QTableView {{background:{p['card']};selection-background-color:{p['accent']};selection-color:white;}}
+    QCalendarWidget QWidget#qt_calendar_navigationbar {{background:{p['bg']};}}
     QTableWidget,QTreeWidget,QListWidget {{background:{p['card']};border:1px solid {p['line']};border-radius:8px;alternate-background-color:{p['bg']};}}
     QHeaderView::section {{background:{p['bg']};border:none;padding:9px;color:{p['muted']};}}
     QTableWidget::item,QTreeWidget::item,QListWidget::item {{padding:7px;}}
@@ -43,4 +45,4 @@ def stylesheet(value="light"):
     QScrollArea > QWidget > QWidget {{background:transparent;}}
     QStatusBar {{background:{p['card']};color:{p['muted']};}}
     QToolTip {{background:{p['card']};color:{p['text']};border:1px solid {p['line']};}}
-    """ + ("QLabel#heading {font-family:'Georgia','SimSun';}" if value == "newsprint" else "")
+    """ + ("QLabel#heading {font-family:'Georgia';}" if value == "newsprint" else "")

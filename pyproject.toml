@@ -1,7 +1,7 @@
 [project]
 name = "tomatotime"
-version = "0.2.1"
-description = "PotatoTime Windows local pomodoro, count-up timer and learning journal"
+version = "0.2.2"
+description = "PotatoTime local pomodoro, count-up timer and learning journal"
 license = "MIT"
 authors = [{name = "dz233"}]
 readme = "README.md"

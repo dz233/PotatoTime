@@ -165,6 +165,9 @@ class MultiTaskTests(unittest.TestCase):
         self.store.backup(path)
         data = json.loads(path.read_text(encoding="utf-8"))
         data["version"] = 1
+        del data["tables"]["task_plans"], data["tables"]["deferred_items"]
+        for task in data["tables"]["tasks"]:
+            task.pop("plan_id")
         for record in data["tables"]["segments"]:
             for key in ("tasks", "allocations", "allocation_mode", "revisions"):
                 record.pop(key)
@@ -196,7 +199,7 @@ class MigrationTests(unittest.TestCase):
             db.close()
             store = Store(path)
             try:
-                self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 3)
                 self.assertTrue(list(path.glob("before-v0.2-*.sqlite3")))
                 self.assertEqual(store.stats(end.date().isoformat())["task_seconds"], {1: 60})
                 self.assertEqual(store.one("segments", 1)["content"], "旧笔记")
