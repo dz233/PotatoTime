@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit,
-    QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
+    QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
     QDoubleSpinBox, QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QLineEdit)
 
@@ -18,7 +18,8 @@ from .audio import EVENTS
 from .synthesis import DEFAULT_PRESETS, PRESETS
 from .core import Config, LABELS, day_seconds, minutes, now, parse
 from .allocation import assignments, effective_before, references, task_title
-from .widgets import DesktopNotice, Form, Ring, HeightHandle, icon, theme
+from .widgets import DesktopNotice, Form, Ring, HeightHandle, calendar_popup, icon, theme
+from .storage import MAX_PLAN_DAYS
 from . import __version__
 from .branding import APP_NAME, APP_TITLE
 from .themes import THEMES
@@ -77,9 +78,14 @@ class MainWindow(QMainWindow):
         self.notification_popup = None
         self.countup_dialog = None
         self.notice_records = []
+        self.deferred_dialog = None
+        self.was_active = False
+        self.was_resting = False
         self.mini = None
         self.tray = None
         self.selected_tasks = list(self.ctrl.task_ids)
+        self.focus_task_day = None
+        self.focus_selection_explicit = False
         self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(icon())
         self.resize(1180, 840)
@@ -202,7 +208,14 @@ class MainWindow(QMainWindow):
         for i, item in enumerate(self.nav_buttons):
             item.setChecked(i == index)
         if index == 2:
+            self.flush_day()
             self.refresh_history()
+        elif index == 1 and not self.ctrl.timer.active and not self.focus_selection_explicit:
+            self.focus_task_day = self.local_today().toString("yyyy-MM-dd")
+            self.refresh_focus_tasks()
+
+    def local_today(self):
+        return QDate(self.ctrl.clock.now().astimezone().date())
 
     def create_today(self):
         layout = self.page("今天，准备做些什么？", None)
@@ -214,12 +227,10 @@ class MainWindow(QMainWindow):
         quote_row.addWidget(self.quote_button)
         layout.addLayout(quote_row)
         toolbar = QHBoxLayout()
-        self.day_picker = QDateEdit(QDate.currentDate())
-        self.day_picker.setCalendarPopup(True)
-        self.day_picker.setDisplayFormat("yyyy-MM-dd")
+        self.day_picker = calendar_popup(QDateEdit(self.local_today()))
         self.day_picker.dateChanged.connect(self.change_day)
         toolbar.addWidget(self.day_picker)
-        toolbar.addWidget(button("回到今天", lambda: self.day_picker.setDate(QDate.currentDate())))
+        toolbar.addWidget(button("回到今天", lambda: self.day_picker.setDate(self.local_today())))
         toolbar.addStretch()
         toolbar.addWidget(button("新建提醒", lambda: self.reminder_form()))
         toolbar.addWidget(button("管理提醒", self.manage_reminders))
@@ -236,6 +247,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(stats_row)
         box, inner = card()
         inner.addWidget(label("今日待办", "subheading"))
+        self.task_estimate_total = label("", "muted")
+        inner.addWidget(self.task_estimate_total)
         self.tasks_table = table(("完成", "任务", "备注", "预计／当日投入"))
         self.tasks_table.setMinimumHeight(180)
         self.tasks_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -266,7 +279,7 @@ class MainWindow(QMainWindow):
         inner.addWidget(label("今天的时间轴", "subheading"))
         self.timeline = self.make_timeline()
         inner.addWidget(self.timeline)
-        inner.addWidget(button("补记时间段", lambda: self.guard(self.manual_form)))
+        inner.addWidget(button("补记时间段", lambda: self.manual_form(day=self.day_picker.date().toPython())))
         layout.addWidget(box)
         box, inner = card()
         self.daily_summary = label("", "muted")
@@ -310,22 +323,40 @@ class MainWindow(QMainWindow):
         data = self.store.one("tasks", identity) if identity else None
         if not new and not data:
             return
+        plan = self.store.task_plan(data)
+        template = plan or data
         form = Form("添加待办" if new else "编辑待办", self)
-        title = form.text("任务", data["title"] if data else "")
-        notes = form.text("备注", data["notes"] if data else "", True)
-        estimate = form.number("预计分钟（0 表示不填）", data["estimate"] / 60 if data else 0, decimal=True)
+        title = form.text("任务", template["title"] if template else "")
+        notes = form.text("备注", template["notes"] if template else "", True)
+        estimate = form.number("预计分钟（0 表示不填）", template["estimate"] / 60 if template else 0, decimal=True)
         unit = form.choice("估时单位", [("分钟", 60), ("小时", 3600), ("番茄（按当前专注时长）", self.focus_minutes.value() * 60)])
         state = form.choice("状态", [("未完成", "todo"), ("进行中", "doing"), ("已完成", "done")], data["status"] if data else "todo")
-        if form.exec():
-            def save():
-                if not title.text().strip():
-                    raise ValueError("请输入任务名称")
-                if identity:
-                    self.store.update("tasks", identity, title=title.text().strip(), notes=notes.toPlainText(), estimate=estimate.value() * unit.currentData(), status=state.currentData())
-                else:
-                    self.store.add_task(self.selected_day(), title.text(), notes.toPlainText(), estimate.value() * unit.currentData(), state.currentData())
-                self.refresh()
-            self.guard(save)
+        recurring = form.check("长期计划", bool(plan))
+        first = form.date("起始日期", QDate.fromString(plan["start_day"], "yyyy-MM-dd") if plan else self.day_picker.date())
+        length = (date.fromisoformat(plan["end_day"]) - date.fromisoformat(plan["start_day"])).days + 1 if plan else 7
+        days = form.number("连续执行天数", length, maximum=MAX_PLAN_DAYS)
+        days.setMinimum(1)
+        detail = label("名称、备注和单日估时应用到计划范围，完成状态按天记录。", "muted")
+        form.form.addRow(detail)
+        def show_plan_fields(checked):
+            form.form.setRowVisible(first, checked)
+            form.form.setRowVisible(days, checked)
+            form.form.setRowVisible(detail, checked)
+        recurring.toggled.connect(show_plan_fields)
+        show_plan_fields(recurring.isChecked())
+        def save():
+            values = (title.text().strip(), notes.toPlainText(), estimate.value() * unit.currentData(), state.currentData())
+            if not values[0]:
+                raise ValueError("请输入任务名称")
+            if recurring.isChecked():
+                self.store.save_task_plan(first.date().toPython(), days.value(), *values, task_id=identity)
+            elif identity:
+                self.store.save_single_task(identity, *values)
+            else:
+                self.store.add_task(self.selected_day(), *values)
+            self.refresh()
+        form.validate_with(save)
+        form.exec()
 
     def task_checked(self, item):
         if item.column() != 0:
@@ -337,6 +368,8 @@ class MainWindow(QMainWindow):
     def focus_task(self):
         identity = self.task_id()
         if identity:
+            self.focus_task_day = self.selected_day()
+            self.focus_selection_explicit = True
             self.selected_tasks = [identity]
             if self.ctrl.timer.active:
                 self.ctrl.associate([identity])
@@ -391,7 +424,13 @@ class MainWindow(QMainWindow):
         inner.addLayout(rests)
         note_actions = QHBoxLayout()
         note_actions.addWidget(button("随手记", self.quick_note))
+        note_actions.addWidget(button("稍后处理", lambda: self.capture_deferred()))
+        self.deferred_button = button("查看待处理", lambda: self.show_deferred())
+        note_actions.addWidget(self.deferred_button)
+        inner.addLayout(note_actions)
+        note_actions = QHBoxLayout()
         note_actions.addWidget(button("本次总结", lambda: self.show_session_summary(self.ctrl.session_id, True) if self.ctrl.session_id and not self.ctrl.timer.active else None))
+        note_actions.addStretch()
         inner.addLayout(note_actions)
         columns.addWidget(box, 1, Qt.AlignmentFlag.AlignTop)
         right = QVBoxLayout()
@@ -531,9 +570,11 @@ class MainWindow(QMainWindow):
         if self.ctrl.timer.active:
             self.ctrl.switch_task(self.task_combo.currentData())
             self.statusBar().showMessage("已切换当前记录任务；原计时继续，切换前的投入保留。", 10000)
+        else:
+            self.focus_selection_explicit = True
 
-    def available_tasks(self, record=None):
-        day = parse(record["start"]).astimezone().date().isoformat() if record else self.selected_day()
+    def available_tasks(self, record=None, day=None):
+        day = parse(record["start"]).astimezone().date().isoformat() if record else day or self.selected_day()
         tasks = self.store.tasks(day)
         extras = references(record) if record else self.store.task_references(self.selected_tasks)
         for ref in extras:
@@ -545,15 +586,19 @@ class MainWindow(QMainWindow):
 
     def choose_tasks(self):
         form = Form("选择本次专注的任务", self)
-        selected = form.task_list(self.available_tasks(), self.selected_tasks)
+        current = self.selected_tasks or ([self.task_combo.currentData()] if self.task_combo.currentData() else [])
+        selected = form.task_list(self.available_tasks(day=self.focus_task_day), current, group_status=True)
         form.form.addRow(label("多选后总时间只计一次。可切换当前任务留下分界，也可结束后右键划分；未分配时显示“未细分”。", "muted"))
         def save():
+            self.focus_selection_explicit = True
             self.selected_tasks = form.selected_tasks(selected)
             if self.ctrl.timer.active:
                 self.ctrl.associate(self.selected_tasks)
-            self.refresh()
-            if not self.selected_tasks and not self.ctrl.timer.active:
+            elif not self.selected_tasks:
+                self.task_combo.blockSignals(True)
                 self.task_combo.setCurrentIndex(0)
+                self.task_combo.blockSignals(False)
+            self.refresh_focus_tasks()
         form.validate_with(save)
         form.exec()
 
@@ -614,7 +659,12 @@ class MainWindow(QMainWindow):
         if check:
             actions.addWidget(button("没有学习了，结束任务", self.end_countup_form))
         else:
-            actions.addWidget(button("去休息", lambda: (self.ctrl.pause(), dialog.close())))
+            def take_rest():
+                self.ctrl.pause()
+                dialog.close()
+                if self.store.deferred_items():
+                    self.show_deferred(automatic=True)
+            actions.addWidget(button("去休息", take_rest))
         layout.addLayout(actions)
         if check:
             layout.addWidget(label("若早已离开学习，可在结束时填写最后专注时间，扣除误计部分。关闭此窗口仍保持暂停。", "muted"))
@@ -707,6 +757,15 @@ class MainWindow(QMainWindow):
         self.pause_button.setText("继续" if timer.paused else "暂停")
         self.stop_button.setEnabled(active)
         resting = active and timer.kind in ("short", "long")
+        if (resting and not self.was_resting) or (self.was_active and not active):
+            if self.store.deferred_items() and not self.quitting:
+                QTimer.singleShot(0, lambda: self.show_deferred(automatic=True))
+        if self.was_active and not active:
+            self.selected_tasks = []
+            self.focus_selection_explicit = False
+            self.focus_task_day = self.local_today().toString("yyyy-MM-dd") if self.pages.currentIndex() == 1 else None
+            self.refresh_focus_tasks()
+        self.was_active, self.was_resting = active, resting
         self.skip_button.setEnabled(resting)
         self.extend_button.setEnabled(resting)
         if active:
@@ -885,6 +944,8 @@ class MainWindow(QMainWindow):
         record = self.store.one("segments", identity)
         menu = QMenu(tree)
         menu.addAction("编辑内容与感想", lambda: self.edit_record(identity))
+        if record["content"] or record["reflection"]:
+            menu.addAction("安排复习", lambda: self.review_form(identity))
         menu.addAction("增加／移除关联任务", lambda: self.association_form(identity))
         split = menu.addAction("按时间划分任务", lambda: self.split_form(identity))
         time = menu.addAction("修正时间与非专注部分", lambda: self.manual_form(record))
@@ -1065,10 +1126,8 @@ class MainWindow(QMainWindow):
         form.form.addRow(label(f"{parse(record['start']).astimezone():%Y-%m-%d %H:%M} · {LABELS[record['kind']]}"))
         content = form.text("做了什么", record["content"], True)
         reflection = form.text("感想／问题", record["reflection"], True)
+        form.form.addRow(button("安排复习", lambda: self.review_form(identity, parent=form)))
         next_step = form.text("下一步", record["next_step"], True)
-        tasks = [("未关联任务", None)] + [(t["title"], t["id"]) for t in self.store.tasks(parse(record["start"]).astimezone().date().isoformat())]
-        if record["task_id"] and all(t[1] != record["task_id"] for t in tasks):
-            tasks.append((record["task_name"] + "（历史任务）", record["task_id"]))
         selected = form.task_list(self.available_tasks(record), [t["id"] for t in references(record)])
         def save():
             self.ctrl.save_note(identity, content.toPlainText(), reflection.toPlainText(), next_step.toPlainText())
@@ -1085,11 +1144,16 @@ class MainWindow(QMainWindow):
         form.validate_with(save)
         form.exec()
 
-    def manual_form(self, record=None):
+    def manual_form(self, record=None, *, day=None):
         form = Form("修正时间（保留原始信息）" if record else "补记时间段", self)
-        date = self.day_picker.date().toPython()
-        initial_end = now().replace(year=date.year, month=date.month, day=date.day, second=0, microsecond=0)
-        start = form.date_time("开始时间", parse(record["start"]) if record else initial_end - timedelta(hours=1), seconds=True)
+        entry_day = day or self.day_picker.date().toPython()
+        current = self.ctrl.clock.now().astimezone()
+        initial_end = datetime.combine(entry_day, current.time().replace(second=0, microsecond=0))
+        midnight = datetime.combine(entry_day, datetime.min.time())
+        if entry_day < current.date():
+            initial_end = max(initial_end, midnight + timedelta(hours=1))
+        initial_start = max(midnight, initial_end - timedelta(hours=1))
+        start = form.date_time("开始时间", parse(record["start"]) if record else initial_start, seconds=True)
         end = form.date_time("结束时间", parse(record["end"]) if record else initial_end, seconds=True)
         start.setObjectName("manualStart")
         end.setObjectName("manualEnd")
@@ -1102,7 +1166,8 @@ class MainWindow(QMainWindow):
         calculated = label("", "muted")
         calculated.setObjectName("manualDuration")
         form.form.addRow(calculated)
-        selected = form.task_list(self.available_tasks(record), [t["id"] for t in references(record)] if record else [])
+        selected = form.task_list(self.available_tasks(record, day=entry_day.isoformat()),
+                                  [t["id"] for t in references(record)] if record else [])
         content = form.text("做了什么", record["content"] if record else "", True)
         content.setObjectName("manualContent")
         reflection = form.text("感想／问题", record["reflection"] if record else "", True)
@@ -1162,15 +1227,20 @@ class MainWindow(QMainWindow):
     def create_history(self):
         layout = self.page("学习日志", "时间、内容和感想，一起留下。双击时间段可以补充记录。")
         actions = QHBoxLayout()
-        self.history_date = QDateEdit(QDate.currentDate())
-        self.history_date.setCalendarPopup(True)
-        self.history_date.setDisplayFormat("yyyy-MM-dd")
-        self.history_date.dateChanged.connect(self.refresh_history)
+        self.history_date = calendar_popup(QDateEdit(self.local_today()))
         self.history_search = QLineEdit()
         self.history_search.setPlaceholderText("搜索全部历史：任务、内容、感想……")
         self.history_search.textChanged.connect(self.refresh_history)
+        self.history_date.dateChanged.connect(lambda *_: self.change_history_day())
         actions.addWidget(self.history_date)
+        actions.addWidget(button("前一天", lambda: self.change_history_day(self.history_date.date().addDays(-1))))
+        actions.addWidget(button("回到今天", lambda: self.change_history_day(self.local_today())))
+        actions.addWidget(button("后一天", lambda: self.change_history_day(self.history_date.date().addDays(1))))
         actions.addWidget(self.history_search, 1)
+        layout.addLayout(actions)
+        actions = QHBoxLayout()
+        actions.addWidget(button("补记时间段", lambda: self.manual_form(day=self.history_date.date().toPython())))
+        actions.addStretch()
         actions.addWidget(button("导出当天", lambda: self.export_day(self.history_date.date().toString("yyyy-MM-dd"))))
         actions.addWidget(button("导出日期范围", self.export_range))
         actions.addWidget(button("周期总结", self.browse_summaries))
@@ -1185,6 +1255,16 @@ class MainWindow(QMainWindow):
         self.history_review.setMaximumHeight(160)
         layout.addWidget(self.history_review)
         layout.addStretch()
+
+    def change_history_day(self, day=None):
+        self.flush_day()
+        if day is not None and day != self.history_date.date():
+            self.history_date.setDate(day)
+            return
+        if self.history_search.text():
+            self.history_search.clear()
+        else:
+            self.refresh_history()
 
     def browse_summaries(self):
         day = self.history_date.date().toString("yyyy-MM-dd")
@@ -1205,10 +1285,24 @@ class MainWindow(QMainWindow):
         records = self.store.rows("SELECT * FROM segments ORDER BY start,id") if text else self.store.segments(day)
         if text:
             records = [r for r in records if text in " ".join(r[k] or "" for k in ("task_name", "content", "reflection", "next_step")).casefold()]
+        current = self.history_tree.currentItem()
+        selected = (current.data(0, Qt.ItemDataRole.UserRole), current.text(1)) if current else None
         self.fill_timeline(self.history_tree, records, None if text else day)
+        if selected:
+            self.select_history_note(*selected)
         stats = self.store.stats(day)
         self.history_summary.setText(f"{day} · 专注 {minutes(stats['focus'])} · 完整番茄 {stats['completed']} 个")
         self.history_review.setPlainText(self.store.day(day)["reflection"])
+
+    def select_history_note(self, identity, detail=None):
+        for index in range(self.history_tree.topLevelItemCount()):
+            item = self.history_tree.topLevelItem(index)
+            if item.data(0, Qt.ItemDataRole.UserRole) == identity:
+                target = next((item.child(i) for i in range(item.childCount())
+                               if item.child(i).text(1) == detail), item)
+                self.history_tree.setCurrentItem(target)
+                return target
+        return None
 
     def close_day(self):
         if self.ctrl.timer.active:
@@ -1255,6 +1349,51 @@ class MainWindow(QMainWindow):
                     self.guard(lambda d=(first + timedelta(days=offset)).isoformat(): self.archive_day(d, Path(folder)))
                 self.statusBar().showMessage("日期范围日志已导出；已有同名文件时生成新版本。", 10000)
 
+    def review_form(self, segment_id, parent=None):
+        if not self.store.one("segments", segment_id):
+            self.statusBar().showMessage("原学习记录不存在", 10000)
+            return False
+        existing = self.store.review_reminder(segment_id)
+        current = self.ctrl.clock.now().astimezone()
+        previous = parse(existing["due"]).astimezone() if existing else None
+        future = previous and previous > current
+        form = Form("安排复习", parent or self)
+        mode = form.choice("复习日期", [("明天", "tomorrow"), ("若干天后", "relative"), ("具体日期时间", "date")],
+                           "date" if future else "tomorrow")
+        days = form.number("几天后", 3, maximum=3650)
+        days.setMinimum(1)
+        due = form.date_time("日期与时间", previous if future else current + timedelta(days=1))
+        def choose_date(*_):
+            choice = mode.currentData()
+            form.form.setRowVisible(days, choice == "relative")
+            if choice != "date":
+                due.blockSignals(True)
+                due.setDate(self.local_today().addDays(days.value() if choice == "relative" else 1))
+                due.blockSignals(False)
+        mode.currentIndexChanged.connect(choose_date)
+        days.valueChanged.connect(choose_date)
+        due.dateChanged.connect(lambda _: mode.setCurrentIndex(mode.findData("date")))
+        choose_date()
+        form.validate_with(lambda: self.ctrl.schedule_review(segment_id, due.dateTime().toPython().astimezone()))
+        if form.exec():
+            self.refresh()
+            self.update_notice_text()
+            return True
+        return False
+
+    def open_review_note(self):
+        notice = self.notice_reviews.currentData()
+        record = self.store.one("segments", notice["segment_id"]) if notice else None
+        if record:
+            self.reveal()
+            day = QDate(parse(record["start"]).astimezone().date())
+            self.change_history_day(day)
+            self.navigate(2)
+            item = self.select_history_note(record["id"], "内容" if record["content"] else "感想")
+            if item:
+                self.history_tree.scrollToItem(item)
+                self.history_tree.setFocus()
+
     def reminder_form(self, schedule=False, existing=None):
         form = Form("预约自动开始" if schedule else "事项提醒", self)
         title = form.text("标题", existing["title"] if existing else "自动开始专注" if schedule else "")
@@ -1300,13 +1439,14 @@ class MainWindow(QMainWindow):
             records = self.store.rows("SELECT * FROM reminders WHERE kind!='deleted' ORDER BY due")
             items.setRowCount(len(records))
             for row, r in enumerate(records):
-                for col, text in enumerate((r["title"], f"{parse(r['due']).astimezone():%Y-%m-%d %H:%M}", "预约" if r["kind"] == "schedule" else "提醒", r["repeat"], "启用" if r["enabled"] else "暂停／已触发")):
+                kind = {"schedule": "预约", "review": "复习"}.get(r["kind"], "提醒")
+                for col, text in enumerate((r["title"], f"{parse(r['due']).astimezone():%Y-%m-%d %H:%M}", kind, r["repeat"], "启用" if r["enabled"] else "暂停／已触发")):
                     item = QTableWidgetItem(text)
                     item.setData(Qt.ItemDataRole.UserRole, r["id"])
                     items.setItem(row, col, item)
             occurrences = self.store.rows("SELECT * FROM occurrences ORDER BY fired DESC LIMIT 20")
             history.setRowCount(len(occurrences))
-            statuses = {"pending": "待处理", "done": "已处理", "seen": "已查看", "snoozed": "稍后提醒", "skipped": "已跳过", "started": "已启动", "canceled": "已取消"}
+            statuses = {"pending": "待处理", "done": "已处理", "seen": "已查看", "snoozed": "稍后提醒", "skipped": "已跳过", "started": "已启动", "canceled": "已取消", "reviewed": "已复习", "rescheduled": "已另约"}
             for row, r in enumerate(occurrences):
                 for col, text in enumerate((r["title"], f"{parse(r['planned']).astimezone():%m-%d %H:%M}", statuses.get(r["status"], r["status"]))):
                     history.setItem(row, col, QTableWidgetItem(text))
@@ -1316,7 +1456,10 @@ class MainWindow(QMainWindow):
         def edit():
             r = selected()
             if r:
-                self.reminder_form(r["kind"] == "schedule", r)
+                if r["kind"] == "review":
+                    self.review_form(r["segment_id"], parent=dialog)
+                else:
+                    self.reminder_form(r["kind"] == "schedule", r)
                 refresh()
         def toggle():
             r = selected()
@@ -1335,9 +1478,11 @@ class MainWindow(QMainWindow):
                     self.ctrl.acknowledge([occurrence["id"]], "canceled")
                 refresh()
                 self.refresh()
+                self.update_notice_text()
         actions = QHBoxLayout()
         for text, fn in (("新增", lambda: (self.reminder_form(), refresh())), ("编辑", edit), ("启用／暂停", toggle), ("删除", delete)):
             actions.addWidget(button(text, fn))
+        actions.addWidget(button("查看待复习", self.show_pending_reviews))
         layout.addLayout(actions)
         items.cellDoubleClicked.connect(lambda *_: edit())
         refresh()
@@ -1345,10 +1490,12 @@ class MainWindow(QMainWindow):
         dialog.show()
 
     def show_notices(self, records):
-        self.notice_records.extend(records)
+        known = {r["id"] for r in self.notice_records}
+        self.notice_records.extend(r for r in records if r["id"] not in known)
         if not self.notice_dialog:
             dialog = QDialog(self, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
             dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             dialog.setWindowTitle(APP_NAME + " · 到时间了")
             dialog.resize(500, 380)
             layout = QVBoxLayout(dialog)
@@ -1357,10 +1504,13 @@ class MainWindow(QMainWindow):
             self.notice_text.setReadOnly(True)
             layout.addWidget(self.notice_text)
             actions = QHBoxLayout()
-            actions.addWidget(button("已处理", lambda: self.finish_notices("done"), True))
+            self.notice_done = button("已处理", lambda: self.finish_notices("done"), True)
+            actions.addWidget(self.notice_done)
             actions.addWidget(button("关闭", lambda: self.finish_notices("seen")))
             layout.addLayout(actions)
-            snooze = QHBoxLayout()
+            self.notice_snooze = QWidget()
+            snooze = QHBoxLayout(self.notice_snooze)
+            snooze.setContentsMargins(0, 0, 0, 0)
             self.snooze_minutes = QSpinBox()
             self.snooze_minutes.setRange(1, 1440)
             self.snooze_minutes.setValue(10)
@@ -1369,21 +1519,70 @@ class MainWindow(QMainWindow):
             for value in (5, 10, 30):
                 snooze.addWidget(button(str(value), lambda checked=False, v=value: self.snooze_minutes.setValue(v)))
             snooze.addWidget(button("稍后提醒", lambda: self.finish_notices("snoozed")))
-            layout.addLayout(snooze)
-            layout.addWidget(button("打开关联待办", self.open_notice_task))
+            layout.addWidget(self.notice_snooze)
+            self.notice_task = button("打开关联待办", self.open_notice_task)
+            layout.addWidget(self.notice_task)
+            self.notice_review_controls = QWidget()
+            reviews = QVBoxLayout(self.notice_review_controls)
+            reviews.setContentsMargins(0, 0, 0, 0)
+            self.notice_reviews = QComboBox()
+            reviews.addWidget(self.notice_reviews)
+            review_actions = QHBoxLayout()
+            review_actions.addWidget(button("打开原笔记", self.open_review_note))
+            review_actions.addWidget(button("标为已复习", self.complete_review, True))
+            review_actions.addWidget(button("另约时间", self.reschedule_review))
+            reviews.addLayout(review_actions)
+            layout.addWidget(self.notice_review_controls)
             dialog.finished.connect(self.notice_closed)
             self.notice_dialog = dialog
+        self.update_notice_text()
+        if self.notice_dialog:
+            self.notice_dialog.show()
+
+    def update_notice_text(self):
+        if not self.notice_dialog:
+            return
+        current = self.notice_reviews.currentData()
+        self.notice_records = [r for r in self.notice_records
+                               if (self.store.one("occurrences", r["id"]) or {}).get("status") == "pending"]
+        if not self.notice_records:
+            self.notice_dialog.close()
+            return
+        ordinary = [r for r in self.notice_records if not r.get("segment_id")]
+        self.notice_done.setVisible(bool(ordinary))
+        self.notice_snooze.setVisible(bool(ordinary))
+        self.notice_task.setVisible(any(r["task_id"] for r in ordinary))
+        self.notice_reviews.clear()
+        for r in self.notice_records:
+            if r.get("segment_id"):
+                self.notice_reviews.addItem(r["title"], r)
+                if current and r["id"] == current["id"]:
+                    self.notice_reviews.setCurrentIndex(self.notice_reviews.count() - 1)
+        self.notice_review_controls.setVisible(bool(self.notice_reviews.count()))
         self.notice_text.setPlainText("\n\n".join(("错过的提醒 · " if r["missed"] else "") + f"{parse(r['planned']).astimezone():%m-%d %H:%M}\n{r['title']}\n{r['note']}" for r in self.notice_records))
-        self.notice_dialog.show()
+
+    def complete_review(self):
+        if notice := self.notice_reviews.currentData():
+            self.ctrl.acknowledge([notice["id"]], "reviewed")
+            self.update_notice_text()
+
+    def reschedule_review(self):
+        if notice := self.notice_reviews.currentData():
+            self.review_form(notice["segment_id"], parent=self.notice_dialog)
 
     def finish_notices(self, status):
-        self.ctrl.acknowledge([r["id"] for r in self.notice_records], status, self.snooze_minutes.value())
-        self.notice_records = []
-        self.notice_dialog.close()
+        if status == "seen":
+            if self.notice_dialog:
+                self.notice_dialog.close()
+            return
+        ordinary = [r["id"] for r in self.notice_records if not r.get("segment_id")]
+        self.ctrl.acknowledge(ordinary, status, self.snooze_minutes.value())
+        self.update_notice_text()
 
     def notice_closed(self, *_):
-        if self.notice_records:
-            self.ctrl.acknowledge([r["id"] for r in self.notice_records], "seen")
+        ordinary = [r["id"] for r in self.notice_records if not r.get("segment_id")]
+        if ordinary:
+            self.ctrl.acknowledge(ordinary, "seen")
         self.notice_records = []
         self.notice_dialog = None
 
@@ -1396,6 +1595,16 @@ class MainWindow(QMainWindow):
             for row in range(self.tasks_table.rowCount()):
                 if self.tasks_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == task["id"]:
                     self.tasks_table.selectRow(row)
+
+    def show_pending_reviews(self):
+        records = self.store.rows("""SELECT o.*, r.segment_id FROM occurrences o
+            JOIN reminders r ON r.id=o.reminder_id WHERE o.status='pending' AND r.kind='review' ORDER BY o.planned""")
+        if records:
+            self.show_notices(records)
+            if self.notice_dialog:
+                self.notice_dialog.raise_()
+        else:
+            QMessageBox.information(self, "待复习", "暂无到期的复习笔记。")
 
     def create_settings(self):
         layout = self.page("设置", "让它适合你的专注习惯。")
@@ -1453,7 +1662,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(volume)
         controls.addStretch()
         inner.addLayout(controls)
-        inner.addWidget(label("桌面小弹窗不触发 Windows 提示音，提醒声音统一由这里控制。", "muted"))
+        inner.addWidget(label("桌面小弹窗的提醒声音由这里控制。", "muted"))
         self.sound_combos = {}
         for event, title in EVENTS.items():
             row = QHBoxLayout()
@@ -1557,6 +1766,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("每日归档已启用：" + folder, 15000)
 
     def apply_theme(self):
+        QApplication.instance().setProperty("potatoTheme", self.theme_name())
         QApplication.instance().setStyleSheet(theme(self.theme_name()))
         self.setStyleSheet(theme(self.theme_name()))
         if self.mini:
@@ -1599,6 +1809,7 @@ class MainWindow(QMainWindow):
             self.mini_stop = button("结束本次", self.stop_focus)
             controls.addWidget(self.mini_stop)
             layout.addLayout(controls)
+            layout.addWidget(button("稍后处理", lambda: self.capture_deferred(self.mini)))
             pin = QCheckBox("始终置顶")
             pin.setChecked(self.store.get("mini_pinned", True))
             def set_pin(value):
@@ -1614,6 +1825,85 @@ class MainWindow(QMainWindow):
             self.mini.setStyleSheet(self.styleSheet())
         self.update_clock()
         self.mini.show()
+
+    def capture_deferred(self, parent=None):
+        text, confirmed = QInputDialog.getText(parent or self, "稍后处理", "先记下一行想法")
+        if confirmed and text.strip():
+            self.ctrl.defer_idea(text)
+            self.refresh_deferred()
+            self.statusBar().showMessage("已加入稍后处理", 5000)
+
+    def show_deferred(self, *, automatic=False):
+        if self.quitting or (automatic and not self.store.deferred_items()):
+            return
+        if not self.deferred_dialog:
+            dialog = QDialog(self, Qt.WindowType.Window)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.setWindowTitle("稍后处理")
+            dialog.resize(540, 340)
+            layout = QVBoxLayout(dialog)
+            self.deferred_list = QListWidget()
+            self.deferred_list.setWordWrap(True)
+            layout.addWidget(self.deferred_list)
+            actions = QHBoxLayout()
+            self.deferred_actions = [
+                button("转为今天的待办", lambda: self.process_deferred("task")),
+                button("设提醒", lambda: self.process_deferred("reminder")),
+                button("标为已处理", lambda: self.process_deferred("done")),
+            ]
+            for action in self.deferred_actions:
+                actions.addWidget(action)
+            actions.addWidget(button("关闭", dialog.close))
+            layout.addLayout(actions)
+            def selected(current, _):
+                for action in self.deferred_actions:
+                    action.setEnabled(current is not None)
+            self.deferred_list.currentItemChanged.connect(selected)
+            dialog.finished.connect(lambda _: setattr(self, "deferred_dialog", None))
+            self.deferred_dialog = dialog
+        self.refresh_deferred()
+        self.deferred_dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, automatic)
+        self.deferred_dialog.show()
+        if not automatic:
+            self.deferred_dialog.raise_()
+            self.deferred_dialog.activateWindow()
+
+    def refresh_deferred(self):
+        pending = self.store.deferred_items()
+        self.deferred_button.setText(f"待处理（{len(pending)}）" if pending else "查看待处理")
+        if not self.deferred_dialog:
+            return
+        current = self.deferred_list.currentItem()
+        previous = current.data(Qt.ItemDataRole.UserRole) if current else None
+        self.deferred_list.clear()
+        for idea in pending:
+            item = QListWidgetItem(idea["text"])
+            item.setData(Qt.ItemDataRole.UserRole, idea["id"])
+            self.deferred_list.addItem(item)
+            if idea["id"] == previous:
+                self.deferred_list.setCurrentItem(item)
+        if not self.deferred_list.currentItem():
+            self.deferred_list.setCurrentRow(0)
+        for action in self.deferred_actions:
+            action.setEnabled(bool(pending))
+
+    def process_deferred(self, action):
+        selected = self.deferred_list.currentItem()
+        if not selected:
+            return
+        identity = selected.data(Qt.ItemDataRole.UserRole)
+        if action == "reminder":
+            form = Form("为这条想法设提醒", self.deferred_dialog)
+            title = selected.text()
+            form.form.addRow(label(title, "muted"))
+            due = form.date_time("日期与时间", self.ctrl.clock.now().astimezone() + timedelta(minutes=10))
+            form.validate_with(lambda: self.ctrl.add_reminder(
+                title, due.dateTime().toPython().astimezone(), deferred_id=identity))
+            form.exec()
+        else:
+            day = self.local_today().toString("yyyy-MM-dd") if action == "task" else None
+            self.guard(lambda: self.store.finish_deferred(identity, day))
+        self.refresh()
 
     def quick_record_popup(self):
         if not self.ctrl.timer.active:
@@ -1666,6 +1956,11 @@ class MainWindow(QMainWindow):
         self.stat_labels[0].setText(minutes(stats["focus"]))
         self.stat_labels[1].setText(str(stats["completed"]))
         self.stat_labels[2].setText(f"{sum(t['status'] == 'done' for t in tasks)}／{len(tasks)}")
+        planned_hours, remainder = divmod(sum(t["estimate"] or 0 for t in tasks), 3600)
+        total = f"{int(planned_hours)} 小时" if planned_hours else ""
+        if remainder >= 3 or not total:
+            total = " ".join(filter(None, (total, minutes(remainder))))
+        self.task_estimate_total.setText(f"总预计用时 {total} · {sum(not t['estimate'] for t in tasks)} 项未估时")
         self.tasks_table.blockSignals(True)
         previous = self.task_id()
         self.tasks_table.setRowCount(len(tasks))
@@ -1685,7 +1980,10 @@ class MainWindow(QMainWindow):
             check.setCheckState(Qt.CheckState.Checked if t["status"] == "done" else Qt.CheckState.Unchecked)
             check.setData(Qt.ItemDataRole.UserRole, t["id"])
             self.tasks_table.setItem(row, 0, check)
-            for col, text in enumerate((t["title"] + state_names.get(t["status"], ""), t["notes"],
+            name = t["title"] + state_names.get(t["status"], "")
+            if self.store.task_plan(t):
+                name += " · 长期计划"
+            for col, text in enumerate((name, t["notes"],
                                        f"{minutes(t['estimate']) if t['estimate'] else '未设置'}／{self.task_time_text(stats, t['id'])}"), 1):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
@@ -1693,16 +1991,39 @@ class MainWindow(QMainWindow):
             if t["id"] == previous:
                 self.tasks_table.selectRow(row)
         self.tasks_table.blockSignals(False)
+        self.refresh_focus_tasks()
+        if self.note_id:
+            record = self.store.one("segments", self.note_id)
+            if record:
+                self.note_title.setText(self.record_title(record))
+        self.fill_timeline(self.timeline, self.store.segments(day), day)
+        upcoming = self.store.rows("SELECT * FROM reminders WHERE enabled=1 ORDER BY due LIMIT 3")
+        self.upcoming.setText("即将到来：\n" + "\n".join(f"{parse(r['due']).astimezone():%m-%d %H:%M} · {r['title']}" for r in upcoming) if upcoming else "暂无已启用的提醒或预约")
+        self.daily_summary.setText(("当天已结束 · " if data["closed"] else "持续更新 · ") +
+            f"专注 {minutes(stats['focus'])} · 休息 {minutes(stats['rest'])} · 提前结束 {stats['partial']} 段\n" +
+            "\n".join(f"{title}：{minutes(value)}" for title, value in stats["by_task"].items()))
+        self.refresh_deferred()
+        self.refresh_history()
+
+    def refresh_focus_tasks(self):
         selected = self.ctrl.next_task if self.ctrl.timer.active else self.task_combo.currentData()
         if self.ctrl.timer.active:
             self.selected_tasks = list(self.ctrl.task_ids)
-        elif len(self.selected_tasks) == 1:
-            selected = self.selected_tasks[0]
+        elif self.focus_task_day and not self.focus_selection_explicit:
+            selected = next((task["id"] for task in self.store.tasks(self.focus_task_day)
+                             if task["status"] not in ("done", "carried")), None)
+            self.selected_tasks = [selected] if selected else []
+        elif self.selected_tasks:
+            if len(self.selected_tasks) == 1:
+                selected = self.selected_tasks[0]
+            elif selected not in self.selected_tasks:
+                selected = None
+        tasks = self.available_tasks(day=self.focus_task_day)
         self.task_combo.blockSignals(True)
         self.task_combo.clear()
         self.task_combo.addItem("暂不细分任务" if len(self.selected_tasks) > 1 else "未关联任务", None)
         for t in tasks:
-            if t["status"] != "carried" and (not self.selected_tasks or t["id"] in self.selected_tasks):
+            if (t["status"] != "carried" or t["id"] in self.selected_tasks) and (not self.selected_tasks or t["id"] in self.selected_tasks):
                 self.task_combo.addItem(t["title"], t["id"])
         if selected and self.ctrl.timer.active and self.task_combo.findData(selected) < 0:
             old = self.store.one("tasks", selected)
@@ -1714,17 +2035,6 @@ class MainWindow(QMainWindow):
         names = "、".join(task["title"] for task in picked if task)
         self.tasks_button.setText("关联任务：" + (names if len(names) < 32 else names[:30] + "…") if names else "选择关联任务（可多选）")
         self.tasks_button.setToolTip(names)
-        if self.note_id:
-            record = self.store.one("segments", self.note_id)
-            if record:
-                self.note_title.setText(self.record_title(record))
-        self.fill_timeline(self.timeline, self.store.segments(day), day)
-        upcoming = self.store.rows("SELECT * FROM reminders WHERE enabled=1 ORDER BY due LIMIT 3")
-        self.upcoming.setText("即将到来：\n" + "\n".join(f"{parse(r['due']).astimezone():%m-%d %H:%M} · {r['title']}" for r in upcoming) if upcoming else "暂无已启用的提醒或预约")
-        self.daily_summary.setText(("当天已结束 · " if data["closed"] else "持续更新 · ") +
-            f"专注 {minutes(stats['focus'])} · 休息 {minutes(stats['rest'])} · 提前结束 {stats['partial']} 段\n" +
-            "\n".join(f"{title}：{minutes(value)}" for title, value in stats["by_task"].items()))
-        self.refresh_history()
 
     def reveal(self):
         self.showNormal()

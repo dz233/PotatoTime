@@ -264,19 +264,33 @@ class Controller(QObject):
         self.changed.emit()
 
     def add_reminder(self, title, due, note="", task_id=None, repeat="once", weekdays=None,
-                     kind="reminder", config=None, sound="default", reminder_id=None):
+                     kind="reminder", config=None, sound="default", reminder_id=None, *, segment_id=None, deferred_id=None):
         if not title.strip() or due <= self.clock.now():
             raise ValueError("请输入标题，并选择未来的提醒时间")
         weekdays = weekdays or []
         if repeat == "weekly" and not weekdays:
             raise ValueError("请选择至少一个星期")
         fields = dict(title=title.strip(), due=stamp(due), note=note, task_id=task_id, repeat=repeat,
-                      weekdays=json.dumps(weekdays), enabled=1, kind=kind, config=json.dumps(config or {}), sound=sound)
-        if reminder_id:
-            self.store.update("reminders", reminder_id, **fields)
-            identity = reminder_id
-        else:
-            identity = self.store.add("reminders", **fields)
+                      weekdays=json.dumps(weekdays), enabled=1, kind=kind, config=json.dumps(config or {}),
+                      sound=sound, segment_id=segment_id)
+        identity = self.store.save_reminder(fields, reminder_id, deferred_id)
+        self.changed.emit()
+        return identity
+
+    def schedule_review(self, segment_id, due):
+        record = self.store.one("segments", segment_id)
+        if not record:
+            raise ValueError("原学习记录不存在")
+        day = parse(record["start"]).astimezone().date()
+        subject = record["task_name"] or day.isoformat() + " 的学习笔记"
+        preview = (record["content"] or record["reflection"]).strip()
+        return self.add_reminder(f"复习 · {subject}", due, preview[:180], kind="review", segment_id=segment_id)
+
+    def defer_idea(self, text):
+        text = text.strip()
+        if not text:
+            raise ValueError("请输入想法")
+        identity = self.store.add("deferred_items", text=text, created=stamp(self.clock.now()))
         self.changed.emit()
         return identity
 
@@ -314,7 +328,8 @@ class Controller(QObject):
             self.store.update("reminders", reminder["id"], due=stamp(following) if following else reminder["due"], enabled=int(following is not None))
             self.changed.emit()
         pending = []
-        for occurrence in self.store.rows("SELECT * FROM occurrences WHERE status IN ('pending','snoozed') ORDER BY planned"):
+        for occurrence in self.store.rows("""SELECT o.*, CASE WHEN r.kind='review' THEN r.segment_id END AS segment_id FROM occurrences o
+            LEFT JOIN reminders r ON r.id=o.reminder_id WHERE o.status IN ('pending','snoozed') ORDER BY o.planned"""):
             if occurrence["id"] in self.presented:
                 continue
             if occurrence["status"] == "snoozed" and parse(occurrence["snooze_due"]) > current:
@@ -322,10 +337,10 @@ class Controller(QObject):
             if self.startup:
                 self.store.update("occurrences", occurrence["id"], missed=1)
                 occurrence["missed"] = 1
-            elif occurrence["status"] == "snoozed":
+            if occurrence["status"] == "snoozed":
                 reminder = self.store.one("reminders", occurrence["reminder_id"])
                 self.store.update("occurrences", occurrence["id"], status="pending", fired=stamp(current))
-                if reminder:
+                if reminder and not self.startup:
                     self.sound.emit("reminder", reminder["sound"])
             self.presented.add(occurrence["id"])
             pending.append(occurrence)

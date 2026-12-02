@@ -3,12 +3,12 @@
 from datetime import timedelta
 import math
 
-from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox, QDoubleSpinBox,
+from PySide6.QtCore import QLocale, Qt, Signal, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPalette
+from PySide6.QtWidgets import (QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDateTimeEdit, QDialog, QDialogButtonBox, QDoubleSpinBox,
                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QSpinBox, QVBoxLayout, QWidget)
 from PySide6.QtWidgets import QListWidget, QListWidgetItem
-from PySide6.QtWidgets import QApplication, QScrollArea, QPushButton
+from PySide6.QtWidgets import QApplication, QScrollArea, QPushButton, QTableView
 
 from .core import now
 from .themes import palette, stylesheet
@@ -17,6 +17,33 @@ from .branding import APP_NAME
 
 def theme(dark=False):
     return stylesheet(dark)
+
+
+class PopupCalendar(QCalendarWidget):
+    def showEvent(self, event):
+        super().showEvent(event)
+        colors = palette(QApplication.instance().property("potatoTheme"))
+        view = self.findChild(QTableView)
+        colors_for_dates = view.palette()
+        for role, color in ((QPalette.ColorRole.Base, colors["card"]), (QPalette.ColorRole.Window, colors["bg"]),
+                            (QPalette.ColorRole.Text, colors["text"]), (QPalette.ColorRole.Highlight, colors["accent"]),
+                            (QPalette.ColorRole.HighlightedText, "#ffffff")):
+            colors_for_dates.setColor(role, QColor(color))
+        colors_for_dates.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(colors["muted"]))
+        view.setPalette(colors_for_dates)
+
+
+def calendar_popup(edit, display_format="yyyy-MM-dd"):
+    edit.setDisplayFormat(display_format)
+    edit.setCalendarPopup(True)
+    calendar = PopupCalendar(edit)
+    calendar.setLocale(QLocale(QLocale.Language.Chinese, QLocale.Country.China))
+    calendar.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
+    calendar.setHorizontalHeaderFormat(QCalendarWidget.HorizontalHeaderFormat.ShortDayNames)
+    calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+    calendar.setMinimumSize(300, 260)
+    edit.setCalendarWidget(calendar)
+    return edit
 
 
 def icon() -> QIcon:
@@ -168,23 +195,35 @@ class Form(QDialog):
         self.buttons.accepted.connect(submit)
         return submit
 
-    def task_list(self, tasks, selected=(), label="关联任务（可多选）"):
+    def task_list(self, tasks, selected=(), label="关联任务（可多选）", *, group_status=False):
         widget = QListWidget()
-        widget.setMaximumHeight(170)
+        widget.setMaximumHeight(230 if group_status else 170)
         widget.setMinimumHeight(95)
-        for task in tasks:
-            item = QListWidgetItem(task["title"])
-            item.setData(Qt.ItemDataRole.UserRole, task["id"])
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if task["id"] in selected else Qt.CheckState.Unchecked)
-            widget.addItem(item)
+        groups = (("未完成", [task for task in tasks if task["status"] not in ("done", "carried")]),
+                  ("已完成", [task for task in tasks if task["status"] == "done"]),
+                  ("已迁移", [task for task in tasks if task["status"] == "carried"])) if group_status else (("", tasks),)
+        for heading, entries in groups:
+            if heading and entries:
+                header = QListWidgetItem(heading)
+                header.setFlags(Qt.ItemFlag.NoItemFlags)
+                widget.addItem(header)
+            for task in entries:
+                item = QListWidgetItem(task["title"])
+                item.setData(Qt.ItemDataRole.UserRole, task["id"])
+                if heading == "未完成":
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if task["id"] in selected else Qt.CheckState.Unchecked)
+                widget.addItem(item)
         self.form.addRow(label, widget)
         return widget
 
     @staticmethod
     def selected_tasks(widget):
         return [widget.item(i).data(Qt.ItemDataRole.UserRole) for i in range(widget.count())
-                if widget.item(i).checkState() == Qt.CheckState.Checked]
+                if widget.item(i).checkState() == Qt.CheckState.Checked and widget.item(i).data(Qt.ItemDataRole.UserRole) is not None]
 
     def text(self, label, value="", multiline=False):
         widget = QPlainTextEdit(value) if multiline else QLineEdit(value)
@@ -214,8 +253,12 @@ class Form(QDialog):
     def date_time(self, label, value=None, seconds=False):
         initial = value or now() + timedelta(minutes=10)
         widget = QDateTimeEdit(initial if seconds else initial.replace(second=0, microsecond=0))
-        widget.setCalendarPopup(True)
-        widget.setDisplayFormat("yyyy-MM-dd HH:mm:ss" if seconds else "yyyy-MM-dd HH:mm")
+        calendar_popup(widget, "yyyy-MM-dd HH:mm:ss" if seconds else "yyyy-MM-dd HH:mm")
+        self.form.addRow(label, widget)
+        return widget
+
+    def date(self, label, value):
+        widget = calendar_popup(QDateEdit(value))
         self.form.addRow(label, widget)
         return widget
 
